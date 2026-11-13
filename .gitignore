@@ -1,0 +1,16 @@
+# Không upload file chứa token / secret lên GitHub
+.env
+.env.*
+!.env.example
+
+# Python cache & virtualenv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Dữ liệu runtime tạm thời
+quest_history.json
+*.log
