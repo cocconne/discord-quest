@@ -40,12 +40,11 @@ logger = logging.getLogger(__name__)
 
 load_dotenv()
 
-BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN") or os.getenv("TOKEN", "")
+BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
 CAPSOLVER_APIKEY = os.getenv("CAPSOLVER_API_KEY", "")
 
-DATA_DIR = os.getenv("DATA_DIR", ".").strip() or "."
-CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
-HISTORY_FILE = os.path.join(DATA_DIR, "quest_history.json")
+CONFIG_FILE = "config.json"
+HISTORY_FILE = "quest_history.json"
 
 # ── Global state ─────────────────────────────────────────────────────────────
 active_sessions: Dict[int, 'QuestSession'] = {}
@@ -58,12 +57,8 @@ quest_history: Dict[str, list] = {}
 # ── Persistence ──────────────────────────────────────────────────────────────
 def load_all():
     global guild_config, quest_history
-    cfg_path = CONFIG_FILE
-    if not os.path.exists(cfg_path) and os.path.exists("config.json"):
-        cfg_path = "config.json"
-
     try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             raw = json.load(f)
         for k, v in raw.items():
             if isinstance(v, int):
@@ -80,7 +75,6 @@ def load_all():
 
 def save_config():
     try:
-        os.makedirs(os.path.dirname(CONFIG_FILE) or ".", exist_ok=True)
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(guild_config, f, ensure_ascii=False, indent=2)
     except Exception:
@@ -88,7 +82,6 @@ def save_config():
 
 def save_history():
     try:
-        os.makedirs(os.path.dirname(HISTORY_FILE) or ".", exist_ok=True)
         with open(HISTORY_FILE, "w", encoding="utf-8") as f:
             json.dump(quest_history, f, ensure_ascii=False, indent=2)
     except Exception:
@@ -744,6 +737,8 @@ class QuestSession:
                     if task_type in progress_data:
                         seconds_done = progress_data[task_type].get("value", seconds_done)
 
+                    # Game Quests Instant Completion (Valorant / 1-Heartbeat quests):
+                    # Check immediately if res contains completed_at or quest is completed after the first heartbeat
                     user_status = body.get("user_status", {}) or {}
                     is_done = (
                         body.get("completed_at") is not None
@@ -800,6 +795,7 @@ class QuestSession:
             await progress_cb(10)
 
         try:
+            # 1. Authorize OAuth2
             oauth_params = urlencode({
                 "response_type": "code",
                 "client_id": app_id,
@@ -831,6 +827,7 @@ class QuestSession:
             if not auth_code:
                 raise RuntimeError(f"Không nhận được authorization code từ OAuth2: {auth_data}")
 
+            # 2. Proxy ticket
             r_ticket = await loop.run_in_executor(
                 None,
                 functools.partial(self.api.post, f"/applications/{app_id}/proxy-tickets", {})
@@ -841,6 +838,7 @@ class QuestSession:
             if not ticket:
                 raise RuntimeError("Proxy ticket rỗng từ Discord")
 
+            # 3. Construct Referrer
             referrer_params = urlencode({
                 "instance_id": "example-cl-instance",
                 "platform": "desktop",
@@ -857,6 +855,7 @@ class QuestSession:
                 "Referer": referrer
             }
 
+            # 4. Authorize with discordsays
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                     f"https://{app_id}.discordsays.com/.proxy/acf/authorize",
@@ -876,6 +875,7 @@ class QuestSession:
                         await progress_cb(pct)
                     await asyncio.sleep(1)
 
+                # 5. Send quest progress
                 headers["X-Auth-Token"] = str(activity_token)
                 async with session.post(
                     f"https://{app_id}.discordsays.com/.proxy/acf/quest/progress",
@@ -902,6 +902,8 @@ class QuestSession:
         quests, quest_countries = await loop.run_in_executor(None, self._scan_all_countries_sync)
         logger.info(f"[RUN] Scan xong: {len(quests)} quests. Bắt đầu xử lý...")
 
+        # 1. Sequential Enroll (Anti-401 rate-limit):
+        # Tự động nhận các quest chưa nhận tuần tự với khoảng nghỉ an toàn 1.5s
         unaccepted = [q for q in quests if not is_enrolled(q) and not is_completed(q) and is_completable(q)]
         if unaccepted:
             logger.info(f"[RUN] Có {len(unaccepted)} quest chưa nhận. Bắt đầu enroll tuần tự với delay 1.5s...")
@@ -920,6 +922,7 @@ class QuestSession:
                         break
                 await asyncio.sleep(1.5)
 
+        # Hiển thị danh sách sau khi đã enroll tuần tự
         all_infos = [
             QuestInfo(q, countries=quest_countries.get(str(q.get("id")), set()))
             for q in quests
@@ -929,6 +932,7 @@ class QuestSession:
 
         self.all_infos = all_infos
 
+        # 2. Xử lý các quest: Quests đã enroll thành công vs Quests không thể enroll
         to_do = [
             (q, QuestInfo(q, countries=quest_countries.get(str(q.get("id")), set())))
             for q in quests
@@ -940,6 +944,7 @@ class QuestSession:
 
         for q, qi in to_do:
             if not is_enrolled(q):
+                # Handle 401 on enroll gracefully without terminating valid quests
                 logger.warning(f"[RUN] Quest '{qi.name}' chưa nhận được trên Discord. Bỏ qua để không ảnh hưởng các quest khác.")
                 res = QuestResult(qi, "FAILED", "Cần nhận trên Discord")
                 results.append(res)
@@ -952,9 +957,8 @@ class QuestSession:
 
         async def _run_single(q, qi, first: bool = False):
             if not self.running: return
-            startup_delay = random.uniform(1.0, 3.0)
-            logger.info(f"[RUN] Khởi động sau {startup_delay:.1f}s cho '{qi.name}'...")
-            await asyncio.sleep(startup_delay)
+            # Delay nhỏ 0.5s cho event loop thở, stagger thực sự đã được xử lý ở _run_one
+            await asyncio.sleep(0.5)
             if not self.running: return
             if on_quest_start: await on_quest_start(qi)
 
@@ -996,15 +1000,29 @@ class QuestSession:
             results.append(result)
             if on_quest_done: await on_quest_done(qi, result)
 
+        # PATCH MODE: Mỗi 7 phút bung thêm 1 patch 6 quest song song.
+        # Ví dụ 21 quest:
+        #   t=0m  → patch 1: quest 1-6   (6 đang chạy)
+        #   t=7m  → patch 2: quest 7-12  (lên tới 12 đang chạy)
+        #   t=14m → patch 3: quest 13-18 (lên tới 18 đang chạy)
+        #   t=21m → patch 4: quest 19-21 (lên tới 21 đang chạy)
         PATCH_SIZE = 6
-        PATCH_DELAY = 7 * 60
+        PATCH_DELAY = 7 * 60  # 7 phút
 
         patches = [actionable[i:i + PATCH_SIZE] for i in range(0, len(actionable), PATCH_SIZE)]
         logger.info(f"[RUN] 🚀 PATCH MODE: {len(actionable)} quest chia thành {len(patches)} patch (mỗi patch {PATCH_SIZE}, cách nhau {PATCH_DELAY // 60} phút)")
 
         all_tasks: list[asyncio.Task] = []
 
-        async def _run_one(q, qi, global_idx):
+        async def _run_one(q, qi, global_idx, patch_stagger_sec: float = 0.0):
+            if not self.running: return
+            # Stagger delay ngẫu nhiên 5-30s riêng mỗi quest trong patch
+            # để tránh cả 6 quest cùng bắn request vào Discord đúng 1 thời điểm
+            if patch_stagger_sec > 0:
+                logger.info(f"[RUN] ⏳ [{global_idx + 1}/{len(actionable)}] Chờ stagger {patch_stagger_sec:.1f}s trước khi bắt đầu: {qi.name}")
+                for _ in range(int(patch_stagger_sec * 10)):
+                    if not self.running: return
+                    await asyncio.sleep(0.1)
             if not self.running: return
             task_t = get_task_type(q) or "?"
             logger.info(f"[RUN] ⚡ [{global_idx + 1}/{len(actionable)}] Bắt đầu: {qi.name} ({task_t})")
@@ -1013,19 +1031,26 @@ class QuestSession:
         try:
             for patch_idx, patch in enumerate(patches):
                 if not self.running: break
+                # Tính global index cho mỗi quest trong patch
                 base_idx = patch_idx * PATCH_SIZE
                 logger.info(f"[RUN] 📦 Bung Patch {patch_idx + 1}/{len(patches)}: {len(patch)} quest (quest #{base_idx + 1}-{base_idx + len(patch)})")
+                logger.info(f"[RUN] 🎲 Mỗi quest trong patch sẽ bắt đầu lệch nhau ngẫu nhiên 5-30s để tránh đồng loạt")
                 for j, (q, qi) in enumerate(patch):
                     if not self.running: break
-                    t = asyncio.create_task(_run_one(q, qi, base_idx + j))
+                    # Random stagger 5-30s cho mỗi quest, quest đầu tiên bắt đầu luôn (stagger = 0)
+                    stagger = 0.0 if j == 0 else random.uniform(5.0, 30.0)
+                    t = asyncio.create_task(_run_one(q, qi, base_idx + j, patch_stagger_sec=stagger))
                     all_tasks.append(t)
 
+                # Chờ 7 phút trước khi bung patch tiếp (trừ patch cuối)
+                # Chia nhỏ sleep 1s để dừng ngay lập tức nếu người dùng bấm Dừng (Stop) trên UI
                 if patch_idx < len(patches) - 1 and self.running:
                     logger.info(f"[RUN] ⏳ Chờ {PATCH_DELAY // 60} phút trước khi bung Patch {patch_idx + 2}...")
                     for _ in range(PATCH_DELAY):
                         if not self.running: break
                         await asyncio.sleep(1)
 
+            # Chờ tất cả task hoàn tất
             if all_tasks:
                 await asyncio.gather(*all_tasks, return_exceptions=True)
         except asyncio.CancelledError:
@@ -1237,6 +1262,7 @@ async def on_guild_remove(guild):
 #  SLASH COMMANDS
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Quest
 @tree.command(name="setquestchannel", description="Đặt kênh để gửi panel quest (Admin only)")
 @app_commands.checks.has_permissions(administrator=True)
 async def setquestchannel(interaction: discord.Interaction, channel: discord.TextChannel):
@@ -1618,7 +1644,18 @@ class PanelContainer(discord.ui.Container):
 
     @_row.button(label="Auto Quest", style=discord.ButtonStyle.primary, emoji=EMOJIS['gamepad'], custom_id="coc:auto_quest")
     async def auto_quest(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.send_message(view=MethodSelectView(), ephemeral=True)
+        try:
+            await interaction.response.send_message(view=MethodSelectView(), ephemeral=True)
+        except discord.errors.HTTPException as e:
+            if e.status == 429:
+                logger.warning(f"[Panel] 429 rate limit khi gửi MethodSelectView, thử followup sau 2s...")
+                await asyncio.sleep(2)
+                try:
+                    await interaction.followup.send(view=MethodSelectView(), ephemeral=True)
+                except Exception:
+                    pass
+            else:
+                raise
 
     @_row.button(label="Status", style=discord.ButtonStyle.secondary, emoji=EMOJIS['chart'], custom_id="coc:status")
     async def status(self, interaction: discord.Interaction, button: Button):
@@ -1882,13 +1919,16 @@ def build_log_v2(user: discord.User, results: list, all_infos: list, stopped: bo
 
     if stopped:
         title = f"## {EMOJIS['stop']} {user.display_name} — Đã dừng giữa chừng\n**{len(comp)}/{pending_total}** quest hoàn thành trong phiên này"
+        colour = 0xFFA500
         body = "\n".join(f"{EMOJIS['green_check']} {r.info.name}" for r in comp)
         body = body if body else "*Chưa hoàn thành quest nào trước khi dừng*"
     elif not results:
         title = f"## {EMOJIS['green_check']} {user.display_name} — Không có quest cần làm\n**{grand_done}/{grand_total}** quest đã hoàn thành từ trước"
+        colour = 0x5865F2
         body = "*Tất cả quest đã được xử lý từ trước.*"
     else:
         title = f"## {EMOJIS['rewards']} {user.display_name} — Hoàn thành!\n{EMOJIS['cupgold']} **{len(comp)}/{len(results)}** quest thành công • Tổng: **{grand_done}/{grand_total}**"
+        colour = 0x00FF88
         lines = [f"{EMOJIS['green_check']} {r.info.name}" for r in comp]
         lines += [f"{EMOJIS['red_cross']} {r.info.name}" for r in fail]
         body = "\n".join(lines) if lines else "*Chưa xử lý quest nào trong phiên này*"
@@ -1906,7 +1946,7 @@ def build_log_v2(user: discord.User, results: list, all_infos: list, stopped: bo
 # ─────────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     if not BOT_TOKEN:
-        print("❌ Thiếu DISCORD_BOT_TOKEN trong biến môi trường!")
+        print("❌ Thiếu DISCORD_BOT_TOKEN trong .env!")
     else:
         print("""
 ╔════════════════════════════════════════╗
