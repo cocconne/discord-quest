@@ -216,6 +216,7 @@ class DiscordAPI:
             "Origin": "https://discord.com",
             "Referer": "https://discord.com/channels/@me",
         })
+        self._fingerprint_loaded = False
 
     def get(self, path: str, **kwargs):
         kwargs.setdefault("timeout", 30)
@@ -240,13 +241,23 @@ class DiscordAPI:
             pass
         self.token = ""
 
-    def get_fingerprint(self) -> Optional[str]:
+    def ensure_fingerprint(self, force: bool = False) -> Optional[str]:
+        if self._fingerprint_loaded and not force:
+            return self.session.headers.get("X-Fingerprint")
         try:
             r = self.get("/experiments")
             if r.status_code == 200:
-                return r.json().get("fingerprint")
-        except Exception: pass
+                fp = r.json().get("fingerprint")
+                if fp:
+                    self.session.headers["X-Fingerprint"] = fp
+                    self._fingerprint_loaded = True
+                    return fp
+        except Exception:
+            pass
         return None
+
+    def get_fingerprint(self) -> Optional[str]:
+        return self.ensure_fingerprint(force=True)
 
     def validate_token(self) -> tuple[bool, Optional[dict]]:
         try:
@@ -286,6 +297,16 @@ def get_expires_at(quest: dict) -> Optional[str]:
 def get_user_status(quest: dict) -> dict:
     us = _get(quest, "userStatus", "user_status")
     return us if isinstance(us, dict) else {}
+
+def _apply_user_status(quest: dict, status_obj: Any) -> bool:
+    if not isinstance(status_obj, dict):
+        return is_enrolled(quest)
+    nested = _get(status_obj, "userStatus", "user_status")
+    us = nested if isinstance(nested, dict) else status_obj
+    if isinstance(us, dict) and us:
+        quest.pop("userStatus", None)
+        quest["user_status"] = us
+    return is_enrolled(quest)
 
 def is_completable(quest: dict) -> bool:
     expires = get_expires_at(quest)
@@ -475,36 +496,91 @@ class QuestSession:
         ok, _ = self._enroll_quest_with_status_sync(quest)
         return ok
 
+    def _refresh_single_quest_sync(self, quest: dict) -> dict:
+        qid = quest.get("id")
+        if not qid:
+            return quest
+        try:
+            rg = self.api.get(f"/quests/{qid}")
+            if rg.status_code == 200:
+                body = rg.json()
+                if isinstance(body, dict):
+                    _apply_user_status(quest, body)
+                    for k in ("traffic_metadata_raw", "traffic_metadata_sealed", "trafficMetadataRaw", "trafficMetadataSealed"):
+                        if k in body and body[k] is not None:
+                            quest[k] = body[k]
+                    return body
+        except Exception:
+            pass
+        return quest
+
     def _enroll_quest_with_status_sync(self, quest: dict) -> tuple[bool, int]:
         qid = quest["id"]
+        self.api.ensure_fingerprint()
+
+        raw_meta = _get(quest, "traffic_metadata_raw", "trafficMetadataRaw")
+        sealed_meta = _get(quest, "traffic_metadata_sealed", "trafficMetadataSealed")
+        if raw_meta is None and sealed_meta is None:
+            fresh = self._refresh_single_quest_sync(quest)
+            if is_enrolled(quest) or is_completed(quest):
+                return True, 200
+            raw_meta = _get(fresh, "traffic_metadata_raw", "trafficMetadataRaw")
+            sealed_meta = _get(fresh, "traffic_metadata_sealed", "trafficMetadataSealed")
+
+        locations = [11, 1]
+        last_status = 0
         for attempt in range(1, 4):
+            loc = locations[min(attempt - 1, len(locations) - 1)]
+            payload = {
+                "location": loc,
+                "is_targeted": False,
+                "metadata_raw": None,
+                "metadata_sealed": None,
+                "traffic_metadata_raw": raw_meta,
+                "traffic_metadata_sealed": sealed_meta,
+            }
             try:
-                r = self.api.post(f"/quests/{qid}/enroll", {
-                    "location": 11, "is_targeted": False,
-                    "metadata_raw": None, "metadata_sealed": None,
-                    "traffic_metadata_raw": quest.get("traffic_metadata_raw"),
-                    "traffic_metadata_sealed": quest.get("traffic_metadata_sealed"),
-                })
+                r = self.api.post(f"/quests/{qid}/enroll", payload)
+                last_status = r.status_code
                 if r.status_code == 429:
-                    retry_after = r.json().get("retry_after", 5)
-                    time.sleep(retry_after + 1)
+                    try:
+                        retry_after = float(r.json().get("retry_after", 5))
+                    except Exception:
+                        retry_after = 5.0
+                    wait_s = min(retry_after + 1.0, 60.0)
+                    logger.warning(f"[ENROLL] Rate limit 429 khi enroll quest {qid}, chờ {wait_s:.1f}s...")
+                    time.sleep(wait_s)
                     continue
-                if r.status_code == 401:
-                    logger.warning(f"[ENROLL] Discord trả về 401 Unauthorized khi enroll quest {qid}")
-                    return False, 401
                 if r.status_code in (200, 201, 204):
                     try:
-                        body = r.json()
-                        if isinstance(body, dict):
-                            quest["user_status"] = body
+                        body = r.json() if r.text else None
                     except Exception:
-                        pass
+                        body = None
+                    enrolled_now = _apply_user_status(quest, body)
+                    if not enrolled_now:
+                        self._refresh_single_quest_sync(quest)
                     return True, r.status_code
+
+                err_preview = (r.text or "")[:300]
+                if r.status_code == 401:
+                    logger.warning(f"[ENROLL] Discord trả về 401 Unauthorized khi enroll quest {qid}: {err_preview}")
+                    return False, 401
+                if r.status_code == 400 and "captcha" in err_preview.lower():
+                    logger.warning(f"[ENROLL] Quest {qid} yêu cầu Captcha khi enroll: {err_preview}")
+                    return False, 400
+
+                logger.warning(f"[ENROLL] Enroll quest {qid} thất bại (attempt {attempt}, location={loc}, HTTP {r.status_code}): {err_preview}")
+                if r.status_code == 400 and attempt == 1:
+                    fresh = self._refresh_single_quest_sync(quest)
+                    raw_meta = _get(fresh, "traffic_metadata_raw", "trafficMetadataRaw") or raw_meta
+                    sealed_meta = _get(fresh, "traffic_metadata_sealed", "trafficMetadataSealed") or sealed_meta
+                    time.sleep(random.uniform(1.0, 2.0))
+                    continue
                 return False, r.status_code
             except Exception as e:
                 logger.error(f"[ENROLL] Lỗi kết nối khi enroll quest {qid}: {e}")
                 return False, 0
-        return False, 0
+        return False, last_status
 
     def _enroll_and_refresh_sync(self, quest: dict) -> tuple[bool, dict]:
         """Enroll one quest and refresh its user status for the worker task."""
@@ -515,16 +591,10 @@ class QuestSession:
         if not ok:
             return False, quest
 
-        try:
-            refreshed = self.api.get(f"/quests/{quest['id']}")
-            if refreshed.status_code == 200:
-                body = refreshed.json()
-                if isinstance(body, dict):
-                    quest["user_status"] = body.get("user_status", body)
-                    return True, body
-        except Exception:
-            pass
-
+        if not is_enrolled(quest):
+            refreshed = self._refresh_single_quest_sync(quest)
+            if isinstance(refreshed, dict) and is_enrolled(refreshed):
+                return True, refreshed
         return True, quest
 
     def _auto_accept_sync(self, quests: list) -> list:
@@ -899,28 +969,60 @@ class QuestSession:
         self.running = True
         loop = asyncio.get_event_loop()
 
+        # Đảm bảo IP/session đã handshake Gateway & lấy X-Fingerprint trước khi quét/nhận quest
+        gw_ok = await gateway_touch(self._token, timeout=20)
+        logger.info(f"[RUN] Gateway touch: {'OK' if gw_ok else 'SKIP/FAIL'}")
+        await loop.run_in_executor(None, self.api.ensure_fingerprint)
+
         quests, quest_countries = await loop.run_in_executor(None, self._scan_all_countries_sync)
         logger.info(f"[RUN] Scan xong: {len(quests)} quests. Bắt đầu xử lý...")
 
         # 1. Sequential Enroll (Anti-401 rate-limit):
-        # Tự động nhận các quest chưa nhận tuần tự với khoảng nghỉ an toàn 1.5s
+        # Tự động nhận các quest chưa nhận tuần tự với khoảng nghỉ an toàn 3-6s
         unaccepted = [q for q in quests if not is_enrolled(q) and not is_completed(q) and is_completable(q)]
         if unaccepted:
-            logger.info(f"[RUN] Có {len(unaccepted)} quest chưa nhận. Bắt đầu enroll tuần tự với delay 1.5s...")
-            for q in unaccepted:
+            logger.info(f"[RUN] Có {len(unaccepted)} quest chưa nhận. Bắt đầu enroll tuần tự...")
+            session_refreshed = False
+            enrolled_any = False
+            for idx, q in enumerate(unaccepted):
                 if not self.running:
                     break
                 name = get_quest_name(q)
                 logger.info(f"[RUN] [Enroll] Đang nhận quest: {name!r}...")
                 ok, status_code = await loop.run_in_executor(None, self._enroll_quest_with_status_sync, q)
+
+                if not ok and status_code == 401:
+                    valid_tok, _ = await loop.run_in_executor(None, self.api.validate_token)
+                    if not valid_tok:
+                        logger.warning("[RUN] [Enroll] Token không còn hợp lệ (401 ở /users/@me). Dừng enroll.")
+                        break
+                    if not session_refreshed:
+                        session_refreshed = True
+                        logger.info("[RUN] [Enroll] Token vẫn hợp lệ, thử làm mới Gateway + Fingerprint và enroll lại...")
+                        await gateway_touch(self._token, timeout=20)
+                        await loop.run_in_executor(None, lambda: self.api.ensure_fingerprint(force=True))
+                        await asyncio.sleep(2.0)
+                        ok, status_code = await loop.run_in_executor(None, self._enroll_quest_with_status_sync, q)
+
                 if ok:
+                    enrolled_any = True
                     logger.info(f"[RUN] [Enroll] ✅ Đã nhận quest: {name!r}")
                 else:
-                    logger.warning(f"[RUN] [Enroll] ⚠️ Không thể tự động nhận quest {name!r} (HTTP {status_code}). (Vui lòng bấm 'Nhận nhiệm vụ' trên Discord nếu cần làm quest này).")
-                    if status_code == 401:
-                        logger.warning("[RUN] [Enroll] Discord trả về 401 khi enroll. Dừng enroll các quest còn lại để bảo vệ an toàn cho token.")
-                        break
-                await asyncio.sleep(1.5)
+                    logger.warning(f"[RUN] [Enroll] ⚠️ Không thể tự động nhận quest {name!r} (HTTP {status_code}).")
+
+                if idx < len(unaccepted) - 1 and self.running:
+                    await asyncio.sleep(random.uniform(3.0, 6.0))
+
+            if enrolled_any and self.running:
+                await asyncio.sleep(random.uniform(1.5, 3.0))
+                refreshed_quests = await loop.run_in_executor(None, self._fetch_quests_sync)
+                if refreshed_quests:
+                    local_by_id = {str(q.get("id")): q for q in quests}
+                    for rq in refreshed_quests:
+                        lq = local_by_id.get(str(rq.get("id")))
+                        if lq and is_enrolled(lq) and not is_enrolled(rq):
+                            _apply_user_status(rq, get_user_status(lq))
+                    quests = refreshed_quests
 
         # Hiển thị danh sách sau khi đã enroll tuần tự
         all_infos = [
@@ -1123,7 +1225,7 @@ async def gateway_touch(token: str, timeout: int = 45, force_enroll_ids: Optiona
                 if _r.status == 200:
                     _d = await _r.json()
                     base = _d.get("url", "wss://gateway.discord.gg")
-                    gw_url = f"{base}?v=9&encoding=json"
+                    gw_url = f"{base}?v=10&encoding=json"
                     logger.info(f"[GATEWAY] Gateway URL: {gw_url}")
     except Exception as _e:
         logger.warning(f"[GATEWAY] Không lấy được gateway URL: {_e} — dùng mặc định")
