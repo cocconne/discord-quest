@@ -1166,55 +1166,43 @@ class QuestSession:
                 results.append(result)
                 if on_quest_done: await on_quest_done(qi, result)
 
-            # PATCH MODE: Mỗi 7 phút bung thêm 1 patch 6 quest song song.
-            # Ví dụ 21 quest:
-            #   t=0m  → patch 1: quest 1-6   (6 đang chạy)
-            #   t=7m  → patch 2: quest 7-12  (lên tới 12 đang chạy)
-            #   t=14m → patch 3: quest 13-18 (lên tới 18 đang chạy)
-            #   t=21m → patch 4: quest 19-21 (lên tới 21 đang chạy)
-            PATCH_SIZE = 6
-            PATCH_DELAY = 7 * 60  # 7 phút
-
-            patches = [actionable[i:i + PATCH_SIZE] for i in range(0, len(actionable), PATCH_SIZE)]
-            logger.info(f"[RUN] 🚀 PATCH MODE: {len(actionable)} quest chia thành {len(patches)} patch (mỗi patch {PATCH_SIZE}, cách nhau {PATCH_DELAY // 60} phút)")
+            # FULL PARALLEL MODE: Chạy song song toàn bộ quest, mỗi quest bắt đầu cách nhau ngẫu nhiên 10-20s
+            STAGGER_MIN = 10.0
+            STAGGER_MAX = 20.0
+            logger.info(
+                f"[RUN] 🚀 FULL PARALLEL MODE: Chạy song song toàn bộ {len(actionable)} quest "
+                f"(mỗi quest bắt đầu lệch nhau ngẫu nhiên {int(STAGGER_MIN)}-{int(STAGGER_MAX)}s)"
+            )
 
             all_tasks: list[asyncio.Task] = []
 
-            async def _run_one(q, qi, global_idx, patch_stagger_sec: float = 0.0):
-                if not self.running: return
-                # Stagger delay ngẫu nhiên 5-30s riêng mỗi quest trong patch
-                # để tránh cả 6 quest cùng bắn request vào Discord đúng 1 thời điểm
-                if patch_stagger_sec > 0:
-                    logger.info(f"[RUN] ⏳ [{global_idx + 1}/{len(actionable)}] Chờ stagger {patch_stagger_sec:.1f}s trước khi bắt đầu: {qi.name}")
-                    for _ in range(int(patch_stagger_sec * 10)):
-                        if not self.running: return
+            async def _run_one(q, qi, global_idx, start_delay_sec: float = 0.0):
+                if not self.running:
+                    return
+                if start_delay_sec > 0:
+                    logger.info(
+                        f"[RUN] ⏳ [{global_idx + 1}/{len(actionable)}] Chờ {start_delay_sec:.1f}s trước khi bắt đầu: {qi.name}"
+                    )
+                    steps = int(start_delay_sec * 10)
+                    for _ in range(steps):
+                        if not self.running:
+                            return
                         await asyncio.sleep(0.1)
-                if not self.running: return
+                if not self.running:
+                    return
                 task_t = get_task_type(q) or "?"
                 logger.info(f"[RUN] ⚡ [{global_idx + 1}/{len(actionable)}] Bắt đầu: {qi.name} ({task_t})")
                 await _run_single(q, qi, first=(global_idx == 0))
 
             try:
-                for patch_idx, patch in enumerate(patches):
-                    if not self.running: break
-                    # Tính global index cho mỗi quest trong patch
-                    base_idx = patch_idx * PATCH_SIZE
-                    logger.info(f"[RUN] 📦 Bung Patch {patch_idx + 1}/{len(patches)}: {len(patch)} quest (quest #{base_idx + 1}-{base_idx + len(patch)})")
-                    logger.info(f"[RUN] 🎲 Mỗi quest trong patch sẽ bắt đầu lệch nhau ngẫu nhiên 5-30s để tránh đồng loạt")
-                    for j, (q, qi) in enumerate(patch):
-                        if not self.running: break
-                        # Random stagger 5-30s cho mỗi quest, quest đầu tiên bắt đầu luôn (stagger = 0)
-                        stagger = 0.0 if j == 0 else random.uniform(5.0, 30.0)
-                        t = asyncio.create_task(_run_one(q, qi, base_idx + j, patch_stagger_sec=stagger))
-                        all_tasks.append(t)
-
-                    # Chờ 7 phút trước khi bung patch tiếp (trừ patch cuối)
-                    # Chia nhỏ sleep 1s để dừng ngay lập tức nếu người dùng bấm Dừng (Stop) trên UI
-                    if patch_idx < len(patches) - 1 and self.running:
-                        logger.info(f"[RUN] ⏳ Chờ {PATCH_DELAY // 60} phút trước khi bung Patch {patch_idx + 2}...")
-                        for _ in range(PATCH_DELAY):
-                            if not self.running: break
-                            await asyncio.sleep(1)
+                cumulative_delay = 0.0
+                for idx, (q, qi) in enumerate(actionable):
+                    if not self.running:
+                        break
+                    if idx > 0:
+                        cumulative_delay += random.uniform(STAGGER_MIN, STAGGER_MAX)
+                    t = asyncio.create_task(_run_one(q, qi, idx, start_delay_sec=cumulative_delay))
+                    all_tasks.append(t)
 
                 # Chờ tất cả task hoàn tất
                 if all_tasks:
@@ -1674,9 +1662,12 @@ class MethodSelectContainer(discord.ui.Container):
     def __init__(self):
         super().__init__()
 
-    @_row.button(label="Auto Quest bằng Token", style=discord.ButtonStyle.primary, emoji=EMOJIS['key'], custom_id="method:token")
+    @_row.button(label="Auto Quest bằng Token", style=discord.ButtonStyle.primary, emoji=EMOJIS['key'], custom_id="method:token", disabled=True)
     async def by_token(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.send_modal(TokenModalQuest())
+        await interaction.response.send_message(
+            view=_simple_panel(f"{EMOJIS['locked']} Tạm khóa", "Chức năng Auto Quest bằng Token hiện đang bị vô hiệu hóa.", discord.Color.orange()),
+            ephemeral=True,
+        )
 
     @_row.button(label="Auto Quest bằng QR", style=discord.ButtonStyle.success, emoji=EMOJIS['phone'], custom_id="method:qr")
     async def by_qr(self, interaction: discord.Interaction, button: Button):
@@ -2004,14 +1995,14 @@ async def _qr_flow_bg(interaction: discord.Interaction):
                             rqdata = data.get("captcha_rqdata", "")
                             rqtoken = data.get("captcha_rqtoken", "")
                             if not NONECAP_API_KEY:
-                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['locked']} Cần CAPTCHA", "Chrome fingerprint không đủ bypass captcha lần này.\nThêm secret **NONECAP_API_KEY** (nonecap.com) để tự động giải.", discord.Color.orange()), ephemeral=True)
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['locked']} Cần CAPTCHA", "Hệ thống cần xác minh captcha lần này. Vui lòng thử lại sau.", discord.Color.orange()), ephemeral=True)
                                 return
-                            await interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "NoneCap đang xử lý (5–30 giây)...", discord.Color.blurple()), ephemeral=True)
+                            await interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "Đang xử lý (5–30 giây)...", discord.Color.blurple()), ephemeral=True)
                             captcha_token, solved_ua, solve_id = await _solve_hcaptcha(
                                 sitekey, rqdata, rqtoken, url="https://discord.com", user_agent=QR_DEFAULT_UA
                             )
                             if not captcha_token:
-                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Captcha thất bại", "NoneCap không giải được. Kiểm tra NONECAP_API_KEY và số dư credits.", discord.Color.red()), ephemeral=True)
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Captcha thất bại", "Không giải được captcha. Vui lòng thử lại sau.", discord.Color.red()), ephemeral=True)
                                 return
                             status, data = await _exchange_ticket(
                                 ticket, captcha_token, captcha_rqtoken=rqtoken, user_agent=solved_ua or QR_DEFAULT_UA
