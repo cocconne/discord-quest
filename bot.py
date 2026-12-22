@@ -1766,48 +1766,9 @@ class TokenModalQuest(Modal, title="Nhập Token Discord"):
                 pass
 
 # ── NoneCap hCaptcha Solver & QR Flow ────────────────────────────────────────
-QR_DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+QR_DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36"
 
-def _make_qr_super_properties(user_agent: str = QR_DEFAULT_UA) -> str:
-    obj = {
-        "os": "Windows",
-        "browser": "Chrome",
-        "device": "",
-        "system_locale": "en-US",
-        "browser_user_agent": user_agent or QR_DEFAULT_UA,
-        "browser_version": "124.0.0.0",
-        "os_version": "10",
-        "referrer": "",
-        "referring_domain": "",
-        "referrer_current": "",
-        "referring_domain_current": "",
-        "release_channel": "stable",
-        "client_build_number": 351000,
-        "client_event_source": None,
-    }
-    return base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()
-
-async def _warmup_qr_session(sess: CurlSession, user_agent: str = QR_DEFAULT_UA) -> str:
-    headers = {
-        "User-Agent": user_agent or QR_DEFAULT_UA,
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Origin": "https://discord.com",
-        "Referer": "https://discord.com/login",
-        "X-Super-Properties": _make_qr_super_properties(user_agent),
-        "X-Discord-Locale": "en-US",
-        "X-Discord-Timezone": "Asia/Ho_Chi_Minh",
-    }
-    try:
-        r = await sess.get("https://discord.com/api/v9/experiments", headers=headers, timeout=8)
-        if r.status_code == 200:
-            data = r.json()
-            return str(data.get("fingerprint") or "")
-    except Exception:
-        pass
-    return ""
-
-def _build_nonecap_payload(sitekey: str, rqdata: str = "", url: str = "https://discord.com/login", user_agent: str = "") -> dict:
+def _build_nonecap_payload(sitekey: str, rqdata: str = "", url: str = "https://discord.com", user_agent: str = "") -> dict:
     payload: Dict[str, Any] = {
         "type": "hcaptcha_enterprise" if rqdata else "hcaptcha",
         "sitekey": sitekey,
@@ -1960,12 +1921,8 @@ async def _exchange_ticket(
     ticket: str,
     captcha_key: str = "",
     captcha_rqtoken: str = "",
-    captcha_session_id: str = "",
     user_agent: str = "",
-    session: Optional[CurlSession] = None,
-    fingerprint: str = "",
 ) -> tuple[int, dict]:
-    ua = user_agent or QR_DEFAULT_UA
     body: Dict[str, Any] = {"ticket": ticket}
     if captcha_key:
         body["captcha_key"] = captcha_key
@@ -1973,41 +1930,19 @@ async def _exchange_ticket(
         body["captcha_rqtoken"] = captcha_rqtoken
     headers = {
         "Content-Type": "application/json",
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "User-Agent": ua,
+        "User-Agent": user_agent or QR_DEFAULT_UA,
         "Origin": "https://discord.com",
-        "Referer": "https://discord.com/login",
-        "X-Super-Properties": _make_qr_super_properties(ua),
+        "Referer": "https://discord.com/",
         "X-Discord-Locale": "en-US",
         "X-Discord-Timezone": "Asia/Ho_Chi_Minh",
     }
-    if fingerprint:
-        headers["X-Fingerprint"] = fingerprint
-    if captcha_key:
-        headers["X-Captcha-Key"] = captcha_key
-    if captcha_rqtoken:
-        headers["X-Captcha-Rqtoken"] = captcha_rqtoken
-    if captcha_session_id:
-        headers["X-Captcha-Session-Id"] = captcha_session_id
-
-    async def _do_post(s: CurlSession) -> tuple[int, dict]:
-        resp = await s.post(
-            "https://discord.com/api/v9/users/@me/remote-auth/login",
-            json=body,
-            headers=headers,
-            timeout=20,
-        )
+    async with CurlSession(impersonate="chrome124") as sess:
+        resp = await sess.post("https://discord.com/api/v9/users/@me/remote-auth/login", json=body, headers=headers)
         try:
             payload = resp.json()
         except Exception:
             payload = {"message": (resp.text or "")[:300]}
         return resp.status_code, payload if isinstance(payload, dict) else {"message": str(payload)}
-
-    if session is not None:
-        return await _do_post(session)
-    async with CurlSession(impersonate="chrome124") as sess:
-        return await _do_post(sess)
 
 async def _qr_flow_bg(interaction: discord.Interaction):
     uid = interaction.user.id
@@ -2027,143 +1962,115 @@ async def _qr_flow_bg(interaction: discord.Interaction):
 
     try:
         uri = "wss://remote-auth-gateway.discord.gg/?v=2"
-        extra_headers = {"Origin": "https://discord.com", "User-Agent": QR_DEFAULT_UA}
-        async with CurlSession(impersonate="chrome124") as qr_http_sess:
-            warmup_task = asyncio.create_task(_warmup_qr_session(qr_http_sess, QR_DEFAULT_UA))
-            async with websockets.connect(uri, additional_headers=extra_headers) as ws:
-                hello = json.loads(await ws.recv())
-                heartbeat_interval = hello["heartbeat_interval"] / 1000.0
-                async def _heartbeat():
-                    while True:
-                        await asyncio.sleep(heartbeat_interval)
-                        try: await ws.send(json.dumps({"op": "heartbeat"}))
-                        except Exception: break
-                hb = asyncio.create_task(_heartbeat())
-                try:
-                    await ws.send(json.dumps({"op": "init", "encoded_public_key": encoded_public_key}))
-                    msg = json.loads(await ws.recv())
-                    decrypted_nonce = _decrypt(msg["encrypted_nonce"])
-                    proof = base64.urlsafe_b64encode(hashlib.sha256(decrypted_nonce).digest()).rstrip(b"=").decode()
-                    await ws.send(json.dumps({"op": "nonce_proof", "proof": proof}))
-                    msg = json.loads(await ws.recv())
-                    fingerprint = msg["fingerprint"]
-                    qr_url = f"https://discordapp.com/ra/{fingerprint}"
-                    qr_img = qrcode.make(qr_url)
-                    buf = io.BytesIO()
-                    qr_img.save(buf, format="PNG")
-                    buf.seek(0)
-                    await interaction.followup.send(
-                        content=f"## {EMOJIS['phone']} Quét mã QR để đăng nhập\n**Mở Discord App** → Ảnh đại diện → **Quét mã QR**\nSau khi quét, nhấn **Xác nhận** trên app.\n-# Mã QR có hiệu lực trong **120 giây**.",
-                        file=discord.File(buf, filename="discord_qr.png"), ephemeral=True)
+        extra_headers = {"Origin": "https://discord.com"}
+        async with websockets.connect(uri, additional_headers=extra_headers) as ws:
+            hello = json.loads(await ws.recv())
+            heartbeat_interval = hello["heartbeat_interval"] / 1000.0
+            async def _heartbeat():
+                while True:
+                    await asyncio.sleep(heartbeat_interval)
+                    try: await ws.send(json.dumps({"op": "heartbeat"}))
+                    except Exception: break
+            hb = asyncio.create_task(_heartbeat())
+            try:
+                await ws.send(json.dumps({"op": "init", "encoded_public_key": encoded_public_key}))
+                msg = json.loads(await ws.recv())
+                decrypted_nonce = _decrypt(msg["encrypted_nonce"])
+                proof = base64.urlsafe_b64encode(hashlib.sha256(decrypted_nonce).digest()).rstrip(b"=").decode()
+                await ws.send(json.dumps({"op": "nonce_proof", "proof": proof}))
+                msg = json.loads(await ws.recv())
+                fingerprint = msg["fingerprint"]
+                qr_url = f"https://discordapp.com/ra/{fingerprint}"
+                qr_img = qrcode.make(qr_url)
+                buf = io.BytesIO()
+                qr_img.save(buf, format="PNG")
+                buf.seek(0)
+                await interaction.followup.send(
+                    content=f"## {EMOJIS['phone']} Quét mã QR để đăng nhập\n**Mở Discord App** → Ảnh đại diện → **Quét mã QR**\nSau khi quét, nhấn **Xác nhận** trên app.\n-# Mã QR có hiệu lực trong **120 giây**.",
+                    file=discord.File(buf, filename="discord_qr.png"), ephemeral=True)
 
-                    token = None
-                    async for raw in ws:
-                        msg = json.loads(raw)
-                        op = msg.get("op")
-                        if op == "pending_ticket":
+                token = None
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    op = msg.get("op")
+                    if op == "pending_ticket":
+                        try:
+                            payload = _decrypt(msg["encrypted_user_payload"]).decode()
+                            parts = payload.split(":")
+                            if len(parts) >= 4:
+                                uname = parts[3]
+                                disc = parts[1]
+                                tag = uname if disc == "0" else f"{uname}#{disc}"
+                                await interaction.followup.send(
+                                    view=_simple_panel(
+                                        f"{EMOJIS['green_check']} Đã quét QR thành công!",
+                                        f"Tài khoản: **{tag}**\nVui lòng mở Discord App và **nhấn Xác nhận** để hoàn tất.",
+                                        discord.Color.green()
+                                    ),
+                                    ephemeral=True
+                                )
+                        except Exception as e:
+                            logger.error(f"[QR] Lỗi giải mã pending_ticket: {type(e).__name__}: {e}")
                             try:
-                                payload = _decrypt(msg["encrypted_user_payload"]).decode()
-                                parts = payload.split(":")
-                                if len(parts) >= 4:
-                                    uname = parts[3]
-                                    disc = parts[1]
-                                    tag = uname if disc == "0" else f"{uname}#{disc}"
-                                    await interaction.followup.send(
-                                        view=_simple_panel(
-                                            f"{EMOJIS['green_check']} Đã quét QR thành công!",
-                                            f"Tài khoản: **{tag}**\nVui lòng mở Discord App và **nhấn Xác nhận** để hoàn tất.",
-                                            discord.Color.green()
-                                        ),
-                                        ephemeral=True
-                                    )
-                            except Exception as e:
-                                logger.error(f"[QR] Lỗi giải mã pending_ticket: {type(e).__name__}: {e}")
-                                try:
-                                    await interaction.followup.send(
-                                        view=_simple_panel(
-                                            f"{EMOJIS['warning']} Lỗi xử lý QR",
-                                            f"Đã quét mã nhưng bot không giải mã được dữ liệu.\nLỗi: `{e}`\nVui lòng thử lại.",
-                                            discord.Color.orange()
-                                        ),
-                                        ephemeral=True
-                                    )
-                                except Exception:
-                                    pass
-                        elif op == "pending_login":
-                            direct_enc = msg.get("encrypted_token")
-                            if direct_enc:
-                                token = _decrypt(direct_enc).decode()
-                                break
-                            ticket = msg.get("ticket", "")
-                            logger.info(f"[QR Auth] pending_login ticket={ticket[:30]}...")
-                            qr_fp = ""
-                            try:
-                                qr_fp = await asyncio.wait_for(asyncio.shield(warmup_task), timeout=2.0)
+                                await interaction.followup.send(
+                                    view=_simple_panel(
+                                        f"{EMOJIS['warning']} Lỗi xử lý QR",
+                                        f"Đã quét mã nhưng bot không giải mã được dữ liệu.\nLỗi: `{e}`\nVui lòng thử lại.",
+                                        discord.Color.orange()
+                                    ),
+                                    ephemeral=True
+                                )
                             except Exception:
                                 pass
-                            status, data = await _exchange_ticket(
-                                ticket,
-                                user_agent=QR_DEFAULT_UA,
-                                session=qr_http_sess,
-                                fingerprint=qr_fp,
-                            )
-                            logger.info(f"[QR Auth] login status={status}")
-                            if status == 400 and data.get("captcha_key") == ["captcha-required"]:
-                                sitekey = data.get("captcha_sitekey", "")
-                                rqdata = data.get("captcha_rqdata", "")
-                                rqtoken = data.get("captcha_rqtoken", "")
-                                cap_session_id = data.get("captcha_session_id", "")
-                                if not NONECAP_API_KEY:
-                                    await interaction.followup.send(view=_simple_panel(f"{EMOJIS['locked']} Cần CAPTCHA", "Hệ thống cần xác minh captcha lần này. Vui lòng thử lại sau.", discord.Color.orange()), ephemeral=True)
-                                    return
-                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "Đang xử lý (5–30 giây)...", discord.Color.blurple()), ephemeral=True)
-                                captcha_token, solved_ua, solve_id = await _solve_hcaptcha(
-                                    sitekey, rqdata, rqtoken, url="https://discord.com/login", user_agent=QR_DEFAULT_UA
-                                )
-                                if not captcha_token:
-                                    await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Captcha thất bại", "Không giải được captcha. Vui lòng thử lại sau.", discord.Color.red()), ephemeral=True)
-                                    return
-                                status, data = await _exchange_ticket(
-                                    ticket,
-                                    captcha_token,
-                                    captcha_rqtoken=rqtoken,
-                                    captcha_session_id=cap_session_id,
-                                    user_agent=solved_ua or QR_DEFAULT_UA,
-                                    session=qr_http_sess,
-                                    fingerprint=qr_fp,
-                                )
-                                logger.info(f"[QR Auth] captcha retry status={status}")
-                                if status == 400 and data.get("captcha_key") == ["captcha-required"]:
-                                    await _report_nonecap_feedback(solve_id, "rejected", "discord-qr-captcha-rejected")
-                            enc_token = data.get("encrypted_token")
-                            if not enc_token:
-                                err_msg = data.get("message", str(data))
-                                if status == 404 and "ticket" in str(err_msg).lower():
-                                    await interaction.followup.send(
-                                        view=_simple_panel(
-                                            f"{EMOJIS['warning']} Phiên QR đã hết hạn",
-                                            "Ticket xác nhận QR chỉ có hiệu lực ngắn và đã hết hạn trong lúc giải captcha.\nVui lòng nhấn **Auto Quest bằng QR** và quét lại mã mới.",
-                                            discord.Color.orange(),
-                                        ),
-                                        ephemeral=True,
-                                    )
-                                else:
-                                    await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Lỗi QR", f"API {status}: {err_msg}", discord.Color.red()), ephemeral=True)
-                                return
-                            token = _decrypt(enc_token).decode()
+                    elif op == "pending_login":
+                        direct_enc = msg.get("encrypted_token")
+                        if direct_enc:
+                            token = _decrypt(direct_enc).decode()
                             break
-                        elif op == "cancel":
-                            await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Đã hủy", "Bạn đã hủy đăng nhập QR.", discord.Color.orange()), ephemeral=True)
+                        ticket = msg.get("ticket", "")
+                        logger.info(f"[QR Auth] pending_login ticket={ticket[:30]}...")
+                        status, data = await _exchange_ticket(ticket)
+                        logger.info(f"[QR Auth] login status={status}")
+                        if status == 400 and data.get("captcha_key") == ["captcha-required"]:
+                            sitekey = data.get("captcha_sitekey", "")
+                            rqdata = data.get("captcha_rqdata", "")
+                            rqtoken = data.get("captcha_rqtoken", "")
+                            if not NONECAP_API_KEY:
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['locked']} Cần CAPTCHA", "Hệ thống cần xác minh captcha lần này. Vui lòng thử lại sau.", discord.Color.orange()), ephemeral=True)
+                                return
+                            # Gửi thông báo song song để không tốn thêm thời gian chờ trước khi giải captcha
+                            asyncio.create_task(
+                                interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "Đang xử lý (5–30 giây)...", discord.Color.blurple()), ephemeral=True)
+                            )
+                            captcha_token, solved_ua, solve_id = await _solve_hcaptcha(
+                                sitekey, rqdata, rqtoken, url="https://discord.com", user_agent=QR_DEFAULT_UA
+                            )
+                            if not captcha_token:
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Captcha thất bại", "Không giải được captcha. Vui lòng thử lại sau.", discord.Color.red()), ephemeral=True)
+                                return
+                            status, data = await _exchange_ticket(
+                                ticket, captcha_token, captcha_rqtoken=rqtoken, user_agent=solved_ua or QR_DEFAULT_UA
+                            )
+                            logger.info(f"[QR Auth] captcha retry status={status}")
+                            if status == 400 and data.get("captcha_key") == ["captcha-required"]:
+                                await _report_nonecap_feedback(solve_id, "rejected", "discord-qr-captcha-rejected")
+                        enc_token = data.get("encrypted_token")
+                        if not enc_token:
+                            err_msg = data.get("message", str(data))
+                            await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Lỗi QR", f"API {status}: {err_msg}", discord.Color.red()), ephemeral=True)
                             return
-                    if not token:
-                        await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Hết hạn", "Mã QR đã hết hạn. Vui lòng thử lại.", discord.Color.red()), ephemeral=True)
+                        token = _decrypt(enc_token).decode()
+                        break
+                    elif op == "cancel":
+                        await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Đã hủy", "Bạn đã hủy đăng nhập QR.", discord.Color.orange()), ephemeral=True)
                         return
-                    _pending_tokens[uid] = token
-                    await interaction.followup.send(view=TermsView(), ephemeral=True, wait=True)
-                finally:
-                    hb.cancel()
-                    if not warmup_task.done():
-                        warmup_task.cancel()
+                if not token:
+                    await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Hết hạn", "Mã QR đã hết hạn. Vui lòng thử lại.", discord.Color.red()), ephemeral=True)
+                    return
+                _pending_tokens[uid] = token
+                await interaction.followup.send(view=TermsView(), ephemeral=True, wait=True)
+            finally:
+                hb.cancel()
     except Exception as e:
         logger.error(f"[QR Auth] Lỗi: {e}")
         try:
