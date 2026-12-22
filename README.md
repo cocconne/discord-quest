@@ -18,7 +18,7 @@ Gói mã nguồn sẵn sàng đẩy lên **GitHub** và deploy lên **Railway**.
 3. Vào [Railway](https://railway.app) → **New Project** → **Deploy from GitHub repo** → chọn repo vừa tạo.
 4. Vào tab **Variables** của service và thêm biến môi trường:
    - `DISCORD_BOT_TOKEN` = `<token bot Discord của bạn>`
-   - `CAPSOLVER_API_KEY` = `<key CapSolver>` *(tùy chọn, dùng nếu quét QR gặp Captcha)*
+   - `NONECAP_API_KEY` = `<key NoneCap (nc_live_...)>` *(tùy chọn, dùng nếu quét QR gặp Captcha)*
 5. *(Khuyên dùng)* Nếu muốn giữ cấu hình `/setquestchannel` và lịch sử `quest_history.json` sau mỗi lần redeploy:
    - Trên Railway bấm **+ Add Volume** → Mount Path: `/data`
    - Thêm biến môi trường: `DATA_DIR=/data`

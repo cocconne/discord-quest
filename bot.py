@@ -40,12 +40,13 @@ logger = logging.getLogger(__name__)
 
 load_dotenv()
 
-BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
-NONECAP_API_KEY = os.getenv("NONECAP_API_KEY", "").strip()
+BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN") or os.getenv("TOKEN", "")
+NONECAP_API_KEY = (os.getenv("NONECAP_API_KEY") or os.getenv("NONECAP_KEY", "")).strip()
 NONECAP_API_BASE = "https://api.nonecap.com/v1"
 
-CONFIG_FILE = "config.json"
-HISTORY_FILE = "quest_history.json"
+DATA_DIR = os.getenv("DATA_DIR", ".").strip() or "."
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+HISTORY_FILE = os.path.join(DATA_DIR, "quest_history.json")
 
 # ── Global state ─────────────────────────────────────────────────────────────
 active_sessions: Dict[int, 'QuestSession'] = {}
@@ -58,8 +59,12 @@ quest_history: Dict[str, list] = {}
 # ── Persistence ──────────────────────────────────────────────────────────────
 def load_all():
     global guild_config, quest_history
+    cfg_path = CONFIG_FILE
+    if not os.path.exists(cfg_path) and os.path.exists("config.json"):
+        cfg_path = "config.json"
+
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        with open(cfg_path, "r", encoding="utf-8") as f:
             raw = json.load(f)
         for k, v in raw.items():
             if isinstance(v, int):
@@ -76,6 +81,7 @@ def load_all():
 
 def save_config():
     try:
+        os.makedirs(os.path.dirname(CONFIG_FILE) or ".", exist_ok=True)
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(guild_config, f, ensure_ascii=False, indent=2)
     except Exception:
@@ -83,6 +89,7 @@ def save_config():
 
 def save_history():
     try:
+        os.makedirs(os.path.dirname(HISTORY_FILE) or ".", exist_ok=True)
         with open(HISTORY_FILE, "w", encoding="utf-8") as f:
             json.dump(quest_history, f, ensure_ascii=False, indent=2)
     except Exception:
@@ -160,13 +167,6 @@ def fetch_latest_build_number() -> int:
         return FALLBACK
     except Exception: return FALLBACK
 
-DESKTOP_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "discord/1.0.9175 Chrome/128.0.6613.186 "
-    "Electron/32.2.7 Safari/537.36"
-)
-
 def make_super_properties(build_number: int, locale: str = "en-US") -> str:
     obj = {
         "os": "Windows",
@@ -177,7 +177,12 @@ def make_super_properties(build_number: int, locale: str = "en-US") -> str:
         "os_arch": "x64",
         "app_arch": "x64",
         "system_locale": locale,
-        "browser_user_agent": DESKTOP_UA,
+        "browser_user_agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "discord/1.0.9175 Chrome/128.0.6613.186 "
+            "Electron/32.2.7 Safari/537.36"
+        ),
         "browser_version": "32.2.7",
         "client_build_number": build_number,
         "native_build_number": 59498,
@@ -186,9 +191,8 @@ def make_super_properties(build_number: int, locale: str = "en-US") -> str:
     return base64.b64encode(json.dumps(obj).encode()).decode()
 
 class DiscordAPI:
-    def __init__(self, token: str, build_number: int, country_profile: Optional[dict] = None, proxy_url: Optional[str] = None):
+    def __init__(self, token: str, build_number: int, country_profile: Optional[dict] = None):
         self.token = token
-        self.proxy_url = (proxy_url or os.getenv("DISCORD_PROXY", "")).strip() or None
         try:
             from curl_cffi.requests import Session as CurlSession
             self.session = CurlSession(impersonate="chrome131")
@@ -197,47 +201,29 @@ class DiscordAPI:
             self.session = requests.Session()
             self._curl_ok = False
 
-        if self.proxy_url:
-            try:
-                self.session.proxies = {"http": self.proxy_url, "https": self.proxy_url}
-            except Exception:
-                pass
-
         locale = DEFAULT_PROFILE.get("locale", "en-US")
-        timezone_str = os.getenv("DISCORD_TIMEZONE", "Asia/Ho_Chi_Minh").strip() or DEFAULT_PROFILE.get("timezone", "America/New_York")
+        timezone_str = DEFAULT_PROFILE.get("timezone", "America/New_York")
         accept_lang = DEFAULT_PROFILE.get("accept_language", "en-US,en;q=0.9")
 
+        ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "discord/1.0.9175 Chrome/128.0.6613.186 "
+            "Electron/32.2.7 Safari/537.36"
+        )
         sp = make_super_properties(build_number, locale=locale)
         self.session.headers.update({
             "Authorization": token,
             "Content-Type": "application/json",
             "Accept": "*/*",
             "Accept-Language": accept_lang,
-            "User-Agent": DESKTOP_UA,
+            "User-Agent": ua,
             "X-Super-Properties": sp,
             "X-Discord-Locale": locale,
             "X-Discord-Timezone": timezone_str,
             "Origin": "https://discord.com",
             "Referer": "https://discord.com/channels/@me",
         })
-        self._fingerprint_loaded = False
-        self._cookies_loaded = False
-
-    def bootstrap_cookies(self, force: bool = False) -> bool:
-        if self._cookies_loaded and not force:
-            return True
-        try:
-            r = self.session.get(
-                "https://discord.com/app",
-                headers={"Accept": "text/html,application/xhtml+xml", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"},
-                timeout=15,
-            )
-            if r.status_code == 200:
-                self._cookies_loaded = True
-                return True
-        except Exception:
-            pass
-        return False
 
     def get(self, path: str, **kwargs):
         kwargs.setdefault("timeout", 30)
@@ -262,23 +248,13 @@ class DiscordAPI:
             pass
         self.token = ""
 
-    def ensure_fingerprint(self, force: bool = False) -> Optional[str]:
-        if self._fingerprint_loaded and not force:
-            return self.session.headers.get("X-Fingerprint")
+    def get_fingerprint(self) -> Optional[str]:
         try:
             r = self.get("/experiments")
             if r.status_code == 200:
-                fp = r.json().get("fingerprint")
-                if fp:
-                    self.session.headers["X-Fingerprint"] = fp
-                    self._fingerprint_loaded = True
-                    return fp
-        except Exception:
-            pass
+                return r.json().get("fingerprint")
+        except Exception: pass
         return None
-
-    def get_fingerprint(self) -> Optional[str]:
-        return self.ensure_fingerprint(force=True)
 
     def validate_token(self) -> tuple[bool, Optional[dict]]:
         try:
@@ -297,8 +273,30 @@ def _get(d: Optional[dict], *keys):
     return None
 
 def get_task_config(quest: dict) -> Optional[dict]:
-    cfg = quest.get("config", {})
-    return _get(cfg, "taskConfig", "task_config", "taskConfigV2", "task_config_v2")
+    cfg = quest.get("config", {}) or {}
+    tc = _get(
+        cfg,
+        "taskConfig", "task_config",
+        "taskConfigV2", "task_config_v2",
+        "taskConfigs", "task_configs",
+        "questConfig", "quest_config",
+        "taskConfiguration", "task_configuration",
+    )
+    if tc and isinstance(tc, dict):
+        return tc
+    if "tasks" in cfg and isinstance(cfg["tasks"], dict):
+        return cfg
+    for t in KNOWN_TASK_TYPES:
+        if t in cfg:
+            return cfg
+    return None
+
+def _resolve_tasks(tc: Optional[dict]) -> dict:
+    if not tc or not isinstance(tc, dict):
+        return {}
+    if "tasks" in tc and isinstance(tc["tasks"], dict):
+        return tc["tasks"]
+    return tc
 
 def get_quest_name(quest: dict) -> str:
     cfg = quest.get("config", {})
@@ -319,16 +317,6 @@ def get_user_status(quest: dict) -> dict:
     us = _get(quest, "userStatus", "user_status")
     return us if isinstance(us, dict) else {}
 
-def _apply_user_status(quest: dict, status_obj: Any) -> bool:
-    if not isinstance(status_obj, dict):
-        return is_enrolled(quest)
-    nested = _get(status_obj, "userStatus", "user_status")
-    us = nested if isinstance(nested, dict) else status_obj
-    if isinstance(us, dict) and us:
-        quest.pop("userStatus", None)
-        quest["user_status"] = us
-    return is_enrolled(quest)
-
 def is_completable(quest: dict) -> bool:
     expires = get_expires_at(quest)
     if expires:
@@ -338,8 +326,8 @@ def is_completable(quest: dict) -> bool:
                 return False
         except Exception: pass
     tc = get_task_config(quest)
-    if not tc or "tasks" not in tc: return False
-    tasks = tc["tasks"]
+    tasks = _resolve_tasks(tc)
+    if not tasks: return False
     return any(tasks.get(t) is not None for t in SUPPORTED_TASKS)
 
 def is_enrolled(quest: dict) -> bool:
@@ -350,13 +338,10 @@ def is_completed(quest: dict) -> bool:
     us = get_user_status(quest)
     if _get(us, "completedAt", "completed_at"):
         return True
-    tc = get_task_config(quest)
-    task_type = get_task_type(quest)
-    if tc and task_type:
-        target = tc.get("tasks", {}).get(task_type, {}).get("target", 0)
-        done = (us.get("progress", {}) or {}).get(task_type, {}).get("value", 0)
-        if target > 0 and done >= target:
-            return True
+    target = get_seconds_needed(quest)
+    done = get_seconds_done(quest)
+    if target > 0 and done >= target:
+        return True
     return False
 
 def is_reward_claimed(quest: dict) -> bool:
@@ -365,24 +350,39 @@ def is_reward_claimed(quest: dict) -> bool:
 
 def get_task_type(quest: dict) -> Optional[str]:
     tc = get_task_config(quest)
-    if not tc or "tasks" not in tc: return None
+    tasks = _resolve_tasks(tc)
+    if not tasks: return None
     for t in KNOWN_TASK_TYPES:
-        if tc["tasks"].get(t) is not None:
+        if tasks.get(t) is not None:
             return t
     return None
 
 def get_seconds_needed(quest: dict) -> int:
     tc = get_task_config(quest)
     task_type = get_task_type(quest)
-    if not tc or not task_type: return 0
-    return tc["tasks"][task_type].get("target", 0)
+    if not task_type: return 0
+    tasks = _resolve_tasks(tc)
+    task = tasks.get(task_type) or {}
+    for key in ("target", "targetValue", "target_value",
+                "duration_seconds", "durationSeconds",
+                "duration", "seconds", "time_seconds"):
+        val = task.get(key)
+        if val:
+            return int(val)
+    return 0
 
 def get_seconds_done(quest: dict) -> float:
     task_type = get_task_type(quest)
     if not task_type: return 0
     us = get_user_status(quest)
     progress = us.get("progress", {}) or {}
-    return progress.get(task_type, {}).get("value", 0)
+    task_progress = progress.get(task_type, {}) or {}
+    for key in ("value", "elapsed", "elapsed_seconds",
+                "elapsedSeconds", "done", "current"):
+        val = task_progress.get(key)
+        if val is not None:
+            return float(val)
+    return 0
 
 def get_enrolled_at(quest: dict) -> Optional[str]:
     us = get_user_status(quest)
@@ -452,6 +452,8 @@ class QuestSession:
         self.dm_messages: list = []
         self.discord_user = None
         self.guild_id: Optional[int] = None
+        self._token_dead: bool = False
+        self._gateway_dead: bool = False
 
     FORCE_ENROLL_IDS: list = []
 
@@ -473,38 +475,120 @@ class QuestSession:
             return None
         except Exception: return None
 
-    def _fetch_quests_sync(self) -> list:
-        try:
-            r = self.api.get("/quests/@me")
-            if r.status_code == 200:
-                data = r.json()
-                quests = data.get("quests", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-                ids = {str(q.get("id")) for q in quests}
-                for force_id in self.FORCE_ENROLL_IDS:
-                    if force_id not in ids:
-                        injected = self._try_force_enroll_quest(force_id)
-                        if injected:
-                            quests.append(injected)
-                        time.sleep(1)
-                        r2 = self.api.get("/quests/@me")
+    @staticmethod
+    def _extract_quests_from_response(data) -> list:
+        if isinstance(data, list):
+            return [q for q in data if isinstance(q, dict) and "id" in q]
+        if isinstance(data, dict):
+            for key in (
+                "quests", "user_quests", "userQuests",
+                "quest_configs", "questConfigs",
+                "available", "availableQuests", "available_quests",
+                "items", "results", "entries",
+            ):
+                val = data.get(key)
+                if isinstance(val, list) and val and all(isinstance(q, dict) for q in val):
+                    return val
+            inner = data.get("data")
+            if isinstance(inner, list) and inner:
+                return [q for q in inner if isinstance(q, dict)]
+            if isinstance(inner, dict):
+                for key in ("quests", "user_quests", "userQuests", "items", "results"):
+                    val = inner.get(key)
+                    if isinstance(val, list) and val:
+                        return val
+            for val in data.values():
+                if isinstance(val, list) and val and isinstance(val[0], dict) and "id" in val[0]:
+                    return val
+        return []
+
+    def _fetch_quests_sync(self) -> Optional[list]:
+        endpoints = ["/quests/@me", "/quests", "/users/@me/quests"]
+        for endpoint in endpoints:
+            try:
+                r = self.api.get(endpoint)
+                if r.status_code == 200:
+                    try:
+                        data = r.json()
+                    except Exception:
+                        continue
+                    quests = self._extract_quests_from_response(data)
+                    ids = {str(q.get("id")) for q in quests}
+                    for force_id in self.FORCE_ENROLL_IDS:
+                        if force_id not in ids:
+                            injected = self._try_force_enroll_quest(force_id)
+                            if injected:
+                                quests.append(injected)
+                            time.sleep(1)
+                            r2 = self.api.get(endpoint)
+                            if r2.status_code == 200:
+                                try:
+                                    quests2 = self._extract_quests_from_response(r2.json())
+                                    if quests2:
+                                        quests = quests2
+                                except Exception:
+                                    pass
+                    if quests:
+                        return quests
+                    continue
+                elif r.status_code == 429:
+                    try:
+                        retry_after = float(r.json().get("retry_after", 10))
+                    except Exception:
+                        retry_after = 10.0
+                    time.sleep(retry_after)
+                    try:
+                        r2 = self.api.get(endpoint)
                         if r2.status_code == 200:
-                            data2 = r2.json()
-                            quests2 = data2.get("quests", []) if isinstance(data2, dict) else (data2 if isinstance(data2, list) else [])
-                            if quests2: quests = quests2
-                return quests
-            elif r.status_code == 429:
-                retry_after = r.json().get("retry_after", 10)
-                time.sleep(retry_after)
-                return self._fetch_quests_sync()
-            return []
-        except Exception: return []
+                            quests = self._extract_quests_from_response(r2.json())
+                            if quests:
+                                return quests
+                    except Exception:
+                        pass
+                elif r.status_code in (401, 403):
+                    logger.warning(f"[FETCH_QUESTS] {endpoint} → HTTP {r.status_code} (token không hợp lệ hoặc bị chặn)")
+                    return None
+                else:
+                    logger.debug(f"[FETCH_QUESTS] {endpoint} → HTTP {r.status_code}")
+            except Exception as e:
+                logger.debug(f"[FETCH_QUESTS] {endpoint} lỗi: {e}")
+                continue
+        return []
 
     def _scan_all_countries_sync(self) -> tuple[list, dict]:
-        main_quests = self._fetch_quests_sync()
+        try:
+            pre = self.api.get("/users/@me")
+            if pre.status_code in (401, 403):
+                self._token_dead = True
+                logger.warning(f"[SCAN] Token chết (HTTP {pre.status_code} trên /users/@me) — dừng quét ngay.")
+                return [], {}
+        except Exception:
+            pass
+        time.sleep(1.5)
+
+        main_quests: list = []
+        for attempt in range(5):
+            if not self.running:
+                return [], {}
+            result = self._fetch_quests_sync()
+            if result is None:
+                self._token_dead = True
+                logger.warning("[SCAN] Token trả về 401/403 trong lúc quét — hủy retry.")
+                return [], {}
+            main_quests = result
+            if main_quests:
+                break
+            if attempt < 4 and self.running:
+                wait = 8 + attempt * 4
+                logger.info(f"[SCAN] Danh sách quest rỗng ở lần {attempt + 1}/5 — chờ {wait}s để session ổn định...")
+                for _ in range(wait):
+                    if not self.running:
+                        return [], {}
+                    time.sleep(1)
+
         logger.info(f"[SCAN] Lấy được {len(main_quests)} quests từ session người dùng.")
         for q in main_quests:
             name = get_quest_name(q)
-            qid = q.get("id", "?")
             enrolled = bool(_get(get_user_status(q), "enrolledAt", "enrolled_at"))
             completed = bool(_get(get_user_status(q), "completedAt", "completed_at"))
             completable = is_completable(q)
@@ -513,147 +597,92 @@ class QuestSession:
             logger.debug(f"[QUEST_LIST] {name!r} | task={task_type} | enrolled={enrolled} completed={completed} completable={completable} | expires={expires[:10] if expires != '?' else '?'}")
         return main_quests, {}
 
-    def _enroll_quest_sync(self, quest: dict) -> bool:
-        ok, _ = self._enroll_quest_with_status_sync(quest)
+    def _enroll_quest_sync(self, quest: dict) -> Optional[bool]:
+        ok, status_code = self._enroll_quest_with_status_sync(quest)
+        if status_code == 401:
+            return None
         return ok
-
-    def _refresh_single_quest_sync(self, quest: dict) -> dict:
-        qid = quest.get("id")
-        if not qid:
-            return quest
-        try:
-            rg = self.api.get(f"/quests/{qid}")
-            if rg.status_code == 200:
-                body = rg.json()
-                if isinstance(body, dict):
-                    _apply_user_status(quest, body)
-                    for k in ("traffic_metadata_raw", "traffic_metadata_sealed", "trafficMetadataRaw", "trafficMetadataSealed"):
-                        if k in body and body[k] is not None:
-                            quest[k] = body[k]
-                    return body
-        except Exception:
-            pass
-        return quest
 
     def _enroll_quest_with_status_sync(self, quest: dict) -> tuple[bool, int]:
         qid = quest["id"]
-        self.api.ensure_fingerprint()
-
-        raw_meta = _get(quest, "traffic_metadata_raw", "trafficMetadataRaw")
-        sealed_meta = _get(quest, "traffic_metadata_sealed", "trafficMetadataSealed")
-        if raw_meta is None and sealed_meta is None:
-            fresh = self._refresh_single_quest_sync(quest)
-            if is_enrolled(quest) or is_completed(quest):
-                return True, 200
-            raw_meta = _get(fresh, "traffic_metadata_raw", "trafficMetadataRaw")
-            sealed_meta = _get(fresh, "traffic_metadata_sealed", "trafficMetadataSealed")
-
-        locations = [11, 1]
         last_status = 0
-        for attempt in range(1, 4):
-            loc = locations[min(attempt - 1, len(locations) - 1)]
-            payload = {
-                "location": loc,
-                "is_targeted": False,
-                "metadata_raw": None,
-                "metadata_sealed": None,
-                "traffic_metadata_raw": raw_meta,
-                "traffic_metadata_sealed": sealed_meta,
-            }
-            try:
-                r = self.api.post(f"/quests/{qid}/enroll", payload, headers={"Referer": "https://discord.com/quest-home"})
-                last_status = r.status_code
-                if r.status_code == 429:
-                    try:
-                        retry_after = float(r.json().get("retry_after", 5))
-                    except Exception:
-                        retry_after = 5.0
-                    wait_s = min(retry_after + 1.0, 60.0)
-                    logger.warning(f"[ENROLL] Rate limit 429 khi enroll quest {qid}, chờ {wait_s:.1f}s...")
-                    time.sleep(wait_s)
-                    continue
-                if r.status_code in (200, 201, 204):
-                    try:
-                        body = r.json() if r.text else None
-                    except Exception:
-                        body = None
-                    enrolled_now = _apply_user_status(quest, body)
-                    if not enrolled_now:
-                        self._refresh_single_quest_sync(quest)
-                    return True, r.status_code
+        for location in (11, 1, 0):
+            for attempt in range(1, 4):
+                try:
+                    payload: Dict[str, Any] = {
+                        "location": location,
+                        "is_targeted": False,
+                        "metadata_raw": None,
+                        "metadata_sealed": None,
+                    }
+                    if attempt == 1:
+                        payload["traffic_metadata_raw"] = quest.get("traffic_metadata_raw")
+                        payload["traffic_metadata_sealed"] = quest.get("traffic_metadata_sealed")
 
-                err_preview = (r.text or "")[:300]
-                if r.status_code == 401:
-                    logger.warning(f"[ENROLL] Discord trả về 401 Unauthorized khi enroll quest {qid}: {err_preview}")
-                    return False, 401
-                if r.status_code == 400 and "captcha" in err_preview.lower():
-                    logger.warning(f"[ENROLL] Quest {qid} yêu cầu Captcha khi enroll: {err_preview}")
-                    if NONECAP_API_KEY:
+                    r = self.api.post(f"/quests/{qid}/enroll", payload)
+                    last_status = r.status_code
+
+                    if r.status_code == 429:
                         try:
-                            cap_data = r.json() if r.text else {}
+                            retry_after = float(r.json().get("retry_after", 5))
                         except Exception:
-                            cap_data = {}
-                        sitekey = str(cap_data.get("captcha_sitekey") or "")
-                        rqdata = str(cap_data.get("captcha_rqdata") or "")
-                        rqtoken = str(cap_data.get("captcha_rqtoken") or "")
-                        if sitekey:
-                            logger.info(f"[ENROLL] Đang giải hCaptcha cho quest {qid} bằng NoneCap...")
-                            cap_token, solved_ua, solve_id = _solve_hcaptcha_nonecap_sync(
-                                sitekey=sitekey,
-                                rqdata=rqdata,
-                                url="https://discord.com/quest-home",
-                                user_agent=DESKTOP_UA,
-                            )
-                            if cap_token:
-                                retry_headers = {
-                                    "Referer": "https://discord.com/quest-home",
-                                    "X-Captcha-Key": cap_token,
-                                }
-                                if rqtoken:
-                                    retry_headers["X-Captcha-Rqtoken"] = rqtoken
-                                if solved_ua:
-                                    retry_headers["User-Agent"] = solved_ua
-                                r_cap = self.api.post(f"/quests/{qid}/enroll", payload, headers=retry_headers)
-                                last_status = r_cap.status_code
-                                if r_cap.status_code in (200, 201, 204):
-                                    try:
-                                        body = r_cap.json() if r_cap.text else None
-                                    except Exception:
-                                        body = None
-                                    enrolled_now = _apply_user_status(quest, body)
-                                    if not enrolled_now:
-                                        self._refresh_single_quest_sync(quest)
-                                    return True, r_cap.status_code
-                                _report_nonecap_feedback_sync(solve_id, "rejected", f"discord-enroll-http-{r_cap.status_code}")
-                                logger.warning(f"[ENROLL] Thử lại enroll sau NoneCap thất bại (HTTP {r_cap.status_code}): {(r_cap.text or '')[:200]}")
-                    return False, 400
-
-                logger.warning(f"[ENROLL] Enroll quest {qid} thất bại (attempt {attempt}, location={loc}, HTTP {r.status_code}): {err_preview}")
-                if r.status_code == 400 and attempt == 1:
-                    fresh = self._refresh_single_quest_sync(quest)
-                    raw_meta = _get(fresh, "traffic_metadata_raw", "trafficMetadataRaw") or raw_meta
-                    sealed_meta = _get(fresh, "traffic_metadata_sealed", "trafficMetadataSealed") or sealed_meta
-                    time.sleep(random.uniform(1.0, 2.0))
+                            retry_after = 5.0
+                        time.sleep(retry_after + 1)
+                        continue
+                    if r.status_code in (200, 201, 204):
+                        try:
+                            body = r.json()
+                            if isinstance(body, dict):
+                                quest["user_status"] = body
+                        except Exception:
+                            pass
+                        return True, r.status_code
+                    if r.status_code == 401:
+                        logger.warning(f"[ENROLL] Discord trả về 401 Unauthorized khi enroll quest {qid}")
+                        return False, 401
+                    if r.status_code in (403, 404):
+                        logger.info(f"[ENROLL] Quest {qid} từ chối (HTTP {r.status_code}) — không đủ điều kiện hoặc không tồn tại.")
+                        return False, r.status_code
+                    if r.status_code in (500, 502, 503):
+                        time.sleep(2)
+                        continue
+                    logger.debug(f"[ENROLL] Quest {qid} loc={location} → HTTP {r.status_code}, thử location tiếp theo...")
+                    break
+                except Exception as e:
+                    logger.error(f"[ENROLL] Lỗi kết nối khi enroll quest {qid} (loc={location}, attempt={attempt}): {e}")
+                    time.sleep(1)
+                    if attempt == 3:
+                        break
                     continue
-                return False, r.status_code
-            except Exception as e:
-                logger.error(f"[ENROLL] Lỗi kết nối khi enroll quest {qid}: {e}")
-                return False, 0
         return False, last_status
 
-    def _enroll_and_refresh_sync(self, quest: dict) -> tuple[bool, dict]:
-        """Enroll one quest and refresh its user status for the worker task."""
+    def _enroll_and_refresh_sync(self, quest: dict) -> tuple[Optional[bool], dict]:
+        """Enroll one quest and merge refreshed userStatus into the original quest dict."""
         if is_enrolled(quest) or is_completed(quest):
             return True, quest
 
         ok, status_code = self._enroll_quest_with_status_sync(quest)
+        if status_code == 401:
+            return None, quest
         if not ok:
             return False, quest
 
-        if not is_enrolled(quest):
-            refreshed = self._refresh_single_quest_sync(quest)
-            if isinstance(refreshed, dict) and is_enrolled(refreshed):
-                return True, refreshed
+        try:
+            refreshed = self.api.get(f"/quests/{quest['id']}")
+            if refreshed.status_code == 200:
+                body = refreshed.json()
+                if isinstance(body, dict):
+                    merged = dict(quest)
+                    for key in ("userStatus", "user_status"):
+                        if key in body:
+                            merged[key] = body[key]
+                    for key in ("completedAt", "completed_at", "enrolledAt", "enrolled_at"):
+                        if key in body:
+                            merged[key] = body[key]
+                    return True, merged
+        except Exception:
+            pass
+
         return True, quest
 
     def _auto_accept_sync(self, quests: list) -> list:
@@ -663,18 +692,50 @@ class QuestSession:
             name = get_quest_name(q)
             logger.info(f"[AUTO_ACCEPT] Enrolling: {name!r}")
             ok = self._enroll_quest_sync(q)
+            if ok is None:
+                self._token_dead = True
+                break
             logger.info(f"[AUTO_ACCEPT] Enroll {name!r}: {'OK' if ok else 'FAIL'}")
             time.sleep(random.uniform(4, 8))
-        if unaccepted:
+        if unaccepted and not self._token_dead:
             time.sleep(random.uniform(4, 7))
-            return self._fetch_quests_sync()
+            refreshed = self._fetch_quests_sync()
+            if refreshed:
+                return refreshed
         return quests
+
+    def _deauthorize_activity_sync(self, application_id: str) -> None:
+        """Gỡ ủy quyền OAuth2 tạm thời sau khi hoàn thành quest ACHIEVEMENT_IN_ACTIVITY."""
+        try:
+            response = self.api.get("/oauth2/tokens")
+            if response.status_code != 200:
+                return
+            tokens = response.json()
+            if not isinstance(tokens, list):
+                return
+            for token_info in tokens:
+                if str((token_info.get("application") or {}).get("id", "")) != str(application_id):
+                    continue
+                token_id = token_info.get("id")
+                if token_id:
+                    self.api.delete(f"/oauth2/tokens/{token_id}")
+                    logger.info(f"[ACHIEVEMENT] Đã gỡ OAuth2 token cho app_id={application_id}")
+                break
+        except Exception as e:
+            logger.debug(f"[ACHIEVEMENT] Không gỡ được OAuth2 app_id={application_id}: {e}")
 
     async def complete_video_async(self, quest: dict, progress_cb=None) -> bool:
         loop = asyncio.get_event_loop()
         qid = quest["id"]
         seconds_needed = get_seconds_needed(quest)
         seconds_done = get_seconds_done(quest)
+
+        if seconds_needed == 0:
+            fn = functools.partial(self.api.post, f"/quests/{qid}/video-progress", {"timestamp": 0})
+            await loop.run_in_executor(None, fn)
+            if progress_cb: await progress_cb(100)
+            return True
+
         enrolled_at_str = get_enrolled_at(quest)
         if enrolled_at_str:
             enrolled_ts = dt.datetime.fromisoformat(enrolled_at_str.replace("Z", "+00:00")).timestamp()
@@ -683,6 +744,8 @@ class QuestSession:
         max_future = 10
         speed = 7
         last_report_pct = -1
+        consecutive_errors = 0
+        server_acked = False
 
         while seconds_done < seconds_needed and self.running:
             max_allowed = (time.time() - enrolled_ts) + max_future
@@ -692,16 +755,41 @@ class QuestSession:
                 payload = {"timestamp": min(seconds_needed, timestamp + random.random())}
                 fn = functools.partial(self.api.post, f"/quests/{qid}/video-progress", payload)
                 r = await loop.run_in_executor(None, fn)
-                if r.status_code == 200:
-                    body = r.json()
-                    if body.get("completed_at"):
-                        if progress_cb: await progress_cb(100)
-                        return True
+                if r.status_code in (200, 202):
+                    consecutive_errors = 0
+                    server_acked = True
+                    if r.status_code == 200:
+                        try:
+                            body = r.json()
+                        except Exception:
+                            body = {}
+                        if body.get("completed_at"):
+                            if progress_cb: await progress_cb(100)
+                            return True
                     seconds_done = min(seconds_needed, timestamp)
                 elif r.status_code == 429:
-                    retry_after = r.json().get("retry_after", 5)
+                    try:
+                        retry_after = float(r.json().get("retry_after", 5))
+                    except Exception:
+                        retry_after = 5.0
                     await asyncio.sleep(retry_after + 1)
                     continue
+                elif r.status_code in (401, 403):
+                    raise RuntimeError(f"Video-progress bị từ chối (HTTP {r.status_code})")
+                elif r.status_code in (500, 502, 503):
+                    logger.warning(f"[VIDEO] Quest {qid} HTTP {r.status_code} — chờ 10s thử lại...")
+                    await asyncio.sleep(10)
+                    continue
+                elif r.status_code == 400:
+                    logger.warning(f"[VIDEO] Quest {qid} HTTP 400 — lùi timestamp và chờ 8s...")
+                    seconds_done = max(0, seconds_done - speed)
+                    await asyncio.sleep(8)
+                    continue
+                else:
+                    consecutive_errors += 1
+                    if consecutive_errors >= 3 and not server_acked:
+                        raise RuntimeError(f"Video-progress lỗi HTTP {r.status_code} × {consecutive_errors}")
+                    await asyncio.sleep(3)
             pct = int(min(100, seconds_done / seconds_needed * 100)) if seconds_needed else 0
             if progress_cb and pct >= last_report_pct + 10:
                 await progress_cb(pct)
@@ -715,45 +803,144 @@ class QuestSession:
         return True
 
     async def complete_heartbeat_async(self, quest: dict, progress_cb=None) -> bool:
+        """Complete PLAY_ON_DESKTOP, PLAY_ON_DESKTOP_V2, and STREAM_ON_DESKTOP with Gateway Opcode 3 game presence."""
         loop = asyncio.get_event_loop()
-        qid = quest["id"]
-        task_type = get_task_type(quest)
+        qid = str(quest["id"])
+        task_type = get_task_type(quest) or "PLAY_ON_DESKTOP"
         seconds_needed = get_seconds_needed(quest)
         seconds_done = get_seconds_done(quest)
-        pid = random.randint(1000, 30000)
+
+        cfg = quest.get("config", {}) or {}
+        app = cfg.get("application", {}) or {}
+        app_id = str(app.get("id", ""))
+        game_name = app.get("name") or get_quest_name(quest)
+
+        if not app_id:
+            raise RuntimeError(f"Quest {qid} thiếu application_id")
+
+        if seconds_needed == 0 or is_completed(quest):
+            fn = functools.partial(self.api.post, f"/quests/{qid}/heartbeat", {"application_id": app_id, "terminal": True})
+            await loop.run_in_executor(None, fn)
+            if progress_cb: await progress_cb(100)
+            return True
+
         last_report_pct = -1
+        consecutive_errors = 0
+        stall_beats = 0
+        heartbeat_auth_fails = 0
+        completed = False
 
-        while seconds_done < seconds_needed and self.running:
-            payload = {"stream_key": f"call:0:{pid}", "terminal": False}
-            fn = functools.partial(self.api.post, f"/quests/{qid}/heartbeat", payload)
-            r = await loop.run_in_executor(None, fn)
-            if r.status_code == 200:
-                body = r.json()
-                progress_data = body.get("progress", {})
-                if progress_data and task_type in progress_data:
-                    seconds_done = progress_data[task_type].get("value", seconds_done)
-                pct = int(min(100, seconds_done / seconds_needed * 100)) if seconds_needed else 0
-                if progress_cb and pct >= last_report_pct + 5:
-                    await progress_cb(pct)
-                    last_report_pct = pct
-                if body.get("completed_at") or seconds_done >= seconds_needed:
-                    fn2 = functools.partial(self.api.post, f"/quests/{qid}/heartbeat", {"stream_key": f"call:0:{pid}", "terminal": True})
-                    await loop.run_in_executor(None, fn2)
-                    if progress_cb: await progress_cb(100)
-                    return True
-            elif r.status_code == 429:
-                retry_after = r.json().get("retry_after", 10)
-                await asyncio.sleep(retry_after + 1)
-                continue
-            await asyncio.sleep(HEARTBEAT_INTERVAL + random.uniform(-5, 8))
+        presence_stop = asyncio.Event()
+        presence_task: Optional[asyncio.Task] = asyncio.create_task(
+            _maintain_game_presence(
+                self._token, app_id, game_name, presence_stop,
+                build_number=self._build_number,
+            )
+        )
 
-        fn2 = functools.partial(self.api.post, f"/quests/{qid}/heartbeat", {"stream_key": f"call:0:{pid}", "terminal": True})
-        await loop.run_in_executor(None, fn2)
+        try:
+            while seconds_done < seconds_needed and self.running:
+                payload = {"application_id": app_id, "terminal": False}
+                fn = functools.partial(self.api.post, f"/quests/{qid}/heartbeat", payload)
+                r = await loop.run_in_executor(None, fn)
+
+                if r.status_code in (200, 202):
+                    consecutive_errors = 0
+                    if r.status_code == 200:
+                        try:
+                            body = r.json()
+                        except Exception:
+                            body = {}
+                        progress_data = body.get("progress", {}) or {}
+                        if task_type in progress_data:
+                            new_val = progress_data[task_type].get("value", seconds_done)
+                            if new_val > seconds_done:
+                                seconds_done = new_val
+                                stall_beats = 0
+                            else:
+                                stall_beats += 1
+                        elif not progress_data:
+                            stall_beats = max(0, stall_beats - 1)
+
+                        user_status = body.get("user_status", {}) or {}
+                        is_done = (
+                            body.get("completed_at") is not None
+                            or user_status.get("completed_at") is not None
+                            or seconds_done >= seconds_needed
+                        )
+                        if is_done:
+                            completed = True
+                            if progress_cb: await progress_cb(100)
+                            break
+
+                        pct = int(min(100, seconds_done / seconds_needed * 100)) if seconds_needed else 0
+                        if progress_cb and pct >= last_report_pct + 5:
+                            await progress_cb(pct)
+                            last_report_pct = pct
+
+                        if stall_beats >= 15:
+                            raise RuntimeError(f"Heartbeat bị đứng tiến độ sau {stall_beats} nhịp ({seconds_done}/{seconds_needed}s)")
+
+                elif r.status_code == 429:
+                    try:
+                        retry_after = float(r.json().get("retry_after", 10))
+                    except Exception:
+                        retry_after = 10.0
+                    await asyncio.sleep(retry_after + 1)
+                    continue
+
+                elif r.status_code in (401, 403):
+                    heartbeat_auth_fails += 1
+                    if heartbeat_auth_fails >= 3:
+                        raise RuntimeError(f"Heartbeat bị từ chối (HTTP {r.status_code}) × 3")
+                    if self._gateway_dead:
+                        await asyncio.sleep(30)
+                        continue
+                    logger.warning(f"[HEARTBEAT] Quest {qid} HTTP {r.status_code} ({heartbeat_auth_fails}/3) — làm mới gateway...")
+                    try:
+                        gw_ok = await gateway_touch(self._token)
+                        if gw_ok:
+                            await asyncio.sleep(3)
+                        else:
+                            self._gateway_dead = True
+                            await asyncio.sleep(30)
+                    except Exception:
+                        await asyncio.sleep(30)
+                    continue
+
+                elif r.status_code in (500, 502, 503):
+                    logger.warning(f"[HEARTBEAT] Quest {qid} HTTP {r.status_code} — chờ 15s thử lại...")
+                    await asyncio.sleep(15)
+                    continue
+
+                else:
+                    consecutive_errors += 1
+                    if consecutive_errors >= 5:
+                        raise RuntimeError(f"Heartbeat {task_type} lỗi HTTP {r.status_code} × {consecutive_errors}")
+                    await asyncio.sleep(5)
+
+                if not completed and self.running:
+                    await asyncio.sleep(random.uniform(61.0, 67.0))
+        finally:
+            presence_stop.set()
+            if presence_task:
+                try:
+                    await asyncio.wait_for(presence_task, timeout=5)
+                except Exception:
+                    presence_task.cancel()
+            try:
+                fn2 = functools.partial(self.api.post, f"/quests/{qid}/heartbeat", {"application_id": app_id, "terminal": True})
+                await loop.run_in_executor(None, fn2)
+            except Exception:
+                logger.debug("[QUEST] Không gửi được terminal heartbeat cho %s", qid, exc_info=True)
+
+        if not completed and seconds_done < seconds_needed:
+            return False
         if progress_cb: await progress_cb(100)
         return True
 
     async def complete_activity_async(self, quest: dict, progress_cb=None) -> bool:
-        """Complete Activity quests (PLAY_ACTIVITY, ACHIEVEMENT_IN_ACTIVITY) via native heartbeat."""
+        """Complete Activity quests (PLAY_ACTIVITY) via native heartbeat."""
         loop = asyncio.get_event_loop()
         qid = str(quest["id"])
         task_type = get_task_type(quest) or "PLAY_ACTIVITY"
@@ -839,14 +1026,15 @@ class QuestSession:
         return True
 
     async def complete_platform_activity_async(self, quest: dict, progress_cb=None) -> bool:
-        """Complete Desktop/Xbox/PlayStation game quests through application heartbeats."""
+        """Complete Xbox/PlayStation game quests through application heartbeats."""
         loop = asyncio.get_event_loop()
         qid = quest["id"]
-        task_type = get_task_type(quest) or "PLAY_ON_DESKTOP"
+        task_type = get_task_type(quest) or "PLAY_ON_XBOX"
         seconds_needed = get_seconds_needed(quest)
         seconds_done = get_seconds_done(quest)
         application_id = str((quest.get("config", {}).get("application") or {}).get("id", ""))
         last_report_pct = -1
+        consecutive_errors = 0
         completed = (seconds_needed > 0 and seconds_done >= seconds_needed) or is_completed(quest)
 
         if not application_id:
@@ -860,37 +1048,43 @@ class QuestSession:
                 }
                 fn = functools.partial(self.api.post, f"/quests/{qid}/heartbeat", payload)
                 r = await loop.run_in_executor(None, fn)
-                if r.status_code == 200:
-                    body = r.json()
-                    progress_data = body.get("progress", {}) or {}
-                    if task_type in progress_data:
-                        seconds_done = progress_data[task_type].get("value", seconds_done)
+                if r.status_code in (200, 202):
+                    consecutive_errors = 0
+                    if r.status_code == 200:
+                        body = r.json()
+                        progress_data = body.get("progress", {}) or {}
+                        if task_type in progress_data:
+                            seconds_done = progress_data[task_type].get("value", seconds_done)
 
-                    # Game Quests Instant Completion (Valorant / 1-Heartbeat quests):
-                    # Check immediately if res contains completed_at or quest is completed after the first heartbeat
-                    user_status = body.get("user_status", {}) or {}
-                    is_done = (
-                        body.get("completed_at") is not None
-                        or user_status.get("completed_at") is not None
-                        or (seconds_needed > 0 and seconds_done >= seconds_needed)
-                    )
-                    if is_done:
-                        completed = True
-                        logger.info(f"[QUEST] Game quest '{qid}' ({task_type}) instant completed / reached target! (completed_at={body.get('completed_at') or user_status.get('completed_at')})")
-                        if progress_cb:
-                            await progress_cb(100)
-                        break
+                        user_status = body.get("user_status", {}) or {}
+                        is_done = (
+                            body.get("completed_at") is not None
+                            or user_status.get("completed_at") is not None
+                            or (seconds_needed > 0 and seconds_done >= seconds_needed)
+                        )
+                        if is_done:
+                            completed = True
+                            logger.info(f"[QUEST] Platform quest '{qid}' ({task_type}) completed! (completed_at={body.get('completed_at') or user_status.get('completed_at')})")
+                            if progress_cb:
+                                await progress_cb(100)
+                            break
 
-                    pct = int(min(100, seconds_done / seconds_needed * 100)) if seconds_needed else 0
-                    if progress_cb and pct >= last_report_pct + 5:
-                        await progress_cb(pct)
-                        last_report_pct = pct
+                        pct = int(min(100, seconds_done / seconds_needed * 100)) if seconds_needed else 0
+                        if progress_cb and pct >= last_report_pct + 5:
+                            await progress_cb(pct)
+                            last_report_pct = pct
                 elif r.status_code == 429:
                     retry_after = r.json().get("retry_after", 10)
                     await asyncio.sleep(retry_after + 1)
                     continue
+                elif r.status_code in (500, 502, 503):
+                    await asyncio.sleep(15)
+                    continue
                 else:
-                    raise RuntimeError(f"Heartbeat {task_type} trả về HTTP {r.status_code}")
+                    consecutive_errors += 1
+                    if consecutive_errors >= 5:
+                        raise RuntimeError(f"Heartbeat {task_type} trả về HTTP {r.status_code}")
+                    await asyncio.sleep(5)
 
                 if not completed:
                     await asyncio.sleep(HEARTBEAT_INTERVAL + random.uniform(-5, 8))
@@ -912,19 +1106,19 @@ class QuestSession:
         return True
 
     async def complete_achievement_in_activity_async(self, quest: dict, progress_cb=None) -> bool:
-        """Complete ACHIEVEMENT_IN_ACTIVITY via Discord Says activity proxy."""
+        """Complete ACHIEVEMENT_IN_ACTIVITY via Discord Says activity proxy and clean up OAuth2 afterwards."""
         loop = asyncio.get_event_loop()
         qid = str(quest["id"])
         app_id = str(((quest.get("config", {}) or {}).get("application", {}) or {}).get("id", ""))
         quest_name = get_quest_name(quest)
         target = get_seconds_needed(quest) or 1
+        authorized = False
 
         logger.info(f"[ACHIEVEMENT] Bắt đầu tự động hoàn thành '{quest_name}' (app_id={app_id}, target={target})...")
         if progress_cb:
             await progress_cb(10)
 
         try:
-            # 1. Authorize OAuth2
             oauth_params = urlencode({
                 "response_type": "code",
                 "client_id": app_id,
@@ -947,6 +1141,7 @@ class QuestSession:
             )
             if r_auth.status_code != 200:
                 raise RuntimeError(f"OAuth authorize HTTP {r_auth.status_code}: {r_auth.text}")
+            authorized = True
 
             auth_data = r_auth.json()
             location = auth_data.get("location", "")
@@ -956,7 +1151,6 @@ class QuestSession:
             if not auth_code:
                 raise RuntimeError(f"Không nhận được authorization code từ OAuth2: {auth_data}")
 
-            # 2. Proxy ticket
             r_ticket = await loop.run_in_executor(
                 None,
                 functools.partial(self.api.post, f"/applications/{app_id}/proxy-tickets", {})
@@ -967,7 +1161,6 @@ class QuestSession:
             if not ticket:
                 raise RuntimeError("Proxy ticket rỗng từ Discord")
 
-            # 3. Construct Referrer
             referrer_params = urlencode({
                 "instance_id": "example-cl-instance",
                 "platform": "desktop",
@@ -984,7 +1177,6 @@ class QuestSession:
                 "Referer": referrer
             }
 
-            # 4. Authorize with discordsays
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                     f"https://{app_id}.discordsays.com/.proxy/acf/authorize",
@@ -1000,11 +1192,12 @@ class QuestSession:
                         raise RuntimeError(f"Không nhận được token từ discordsays: {acf_auth}")
 
                 for pct in range(30, 90, 30):
+                    if not self.running:
+                        return False
                     if progress_cb:
                         await progress_cb(pct)
                     await asyncio.sleep(1)
 
-                # 5. Send quest progress
                 headers["X-Auth-Token"] = str(activity_token)
                 async with session.post(
                     f"https://{app_id}.discordsays.com/.proxy/acf/quest/progress",
@@ -1022,237 +1215,182 @@ class QuestSession:
         except Exception as e:
             logger.error(f"[ACHIEVEMENT] Lỗi hoàn thành '{quest_name}': {e}")
             raise
+        finally:
+            if authorized and app_id:
+                await loop.run_in_executor(None, self._deauthorize_activity_sync, app_id)
 
     async def run_once(self, on_quests_found=None, on_quest_start=None, on_quest_progress=None,
-                       on_quest_done=None, on_all_done=None):
+                       on_quest_done=None, on_all_done=None, skip_gateway_touch: bool = False):
         self.running = True
         loop = asyncio.get_event_loop()
 
-        # Giữ Gateway mở + lấy cookie phiên (__dcfduid/__sdcfduid) & X-Fingerprint trong suốt lúc quét và enroll
-        gw_session = PersistentGateway(self._token, self._build_number)
-        try:
-            await loop.run_in_executor(None, self.api.bootstrap_cookies)
-            gw_ok = await gw_session.start(timeout=20.0)
-            logger.info(f"[RUN] Persistent Gateway: {'READY' if gw_ok else 'SKIP/FAIL'}")
-            await loop.run_in_executor(None, self.api.ensure_fingerprint)
+        if not skip_gateway_touch:
+            await asyncio.sleep(random.uniform(2.0, 5.0))
+            if not self.running:
+                return
+            logger.info("[RUN] Khởi động gateway_touch để đồng bộ session trước khi quét quest...")
+            gw_ok = await gateway_touch(self._token)
+            if gw_ok:
+                logger.info("[RUN] Gateway READY — chờ 3s để đồng bộ dữ liệu...")
+                await asyncio.sleep(3)
+            else:
+                self._gateway_dead = True
+                logger.warning("[RUN] Gateway touch thất bại — vẫn tiếp tục thử REST API...")
+                await asyncio.sleep(2)
 
-            quests, quest_countries = await loop.run_in_executor(None, self._scan_all_countries_sync)
-            logger.info(f"[RUN] Scan xong: {len(quests)} quests. Bắt đầu xử lý...")
+        quests, quest_countries = await loop.run_in_executor(None, self._scan_all_countries_sync)
+        logger.info(f"[RUN] Scan xong: {len(quests)} quests. Bắt đầu xử lý...")
 
-            # 1. Sequential Enroll (Anti-401): giãn nhịp 6-12s khi giữ Gateway mở
-            unaccepted = [q for q in quests if not is_enrolled(q) and not is_completed(q) and is_completable(q)]
-            if unaccepted:
-                logger.info(f"[RUN] Có {len(unaccepted)} quest chưa nhận. Bắt đầu enroll tuần tự (delay 6-12s)...")
-                session_refreshed = False
-                enrolled_any = False
-                for idx, q in enumerate(unaccepted):
-                    if not self.running:
-                        break
-                    name = get_quest_name(q)
-                    logger.info(f"[RUN] [Enroll] Đang nhận quest: {name!r}...")
-                    ok, status_code = await loop.run_in_executor(None, self._enroll_quest_with_status_sync, q)
+        if self._token_dead:
+            if on_all_done:
+                await on_all_done([], [])
+            self.running = False
+            return
 
-                    if not ok and status_code == 401:
-                        valid_tok, _ = await loop.run_in_executor(None, self.api.validate_token)
-                        if not valid_tok:
-                            logger.warning("[RUN] [Enroll] Token không còn hợp lệ (401 ở /users/@me). Dừng enroll.")
-                            break
-                        if not session_refreshed:
-                            session_refreshed = True
-                            logger.info("[RUN] [Enroll] Token vẫn hợp lệ, làm mới Cookie + Gateway + Fingerprint và thử lại...")
-                            await gw_session.close()
-                            gw_session = PersistentGateway(self._token, self._build_number)
-                            await loop.run_in_executor(None, lambda: self.api.bootstrap_cookies(force=True))
-                            await gw_session.start(timeout=20.0)
-                            await loop.run_in_executor(None, lambda: self.api.ensure_fingerprint(force=True))
-                            await asyncio.sleep(3.0)
-                            ok, status_code = await loop.run_in_executor(None, self._enroll_quest_with_status_sync, q)
-
-                    if ok:
-                        enrolled_any = True
-                        logger.info(f"[RUN] [Enroll] ✅ Đã nhận quest: {name!r}")
-                    else:
-                        logger.warning(f"[RUN] [Enroll] ⚠️ Không thể tự động nhận quest {name!r} (HTTP {status_code}).")
-
-                    if idx < len(unaccepted) - 1 and self.running:
-                        await asyncio.sleep(random.uniform(6.0, 12.0))
-
-                if enrolled_any and self.running:
-                    await asyncio.sleep(random.uniform(1.5, 3.0))
-                    refreshed_quests = await loop.run_in_executor(None, self._fetch_quests_sync)
-                    if refreshed_quests:
-                        local_by_id = {str(q.get("id")): q for q in quests}
-                        for rq in refreshed_quests:
-                            lq = local_by_id.get(str(rq.get("id")))
-                            if lq and is_enrolled(lq) and not is_enrolled(rq):
-                                _apply_user_status(rq, get_user_status(lq))
-                        quests = refreshed_quests
-
-            # Hiển thị danh sách sau khi đã enroll tuần tự
-            all_infos = [
-                QuestInfo(q, countries=quest_countries.get(str(q.get("id")), set()))
-                for q in quests
-            ]
-            if on_quests_found:
-                await on_quests_found(all_infos)
-
-            self.all_infos = all_infos
-
-            # 2. Xử lý các quest: Quests đã enroll thành công vs Quests không thể enroll
-            to_do = [
-                (q, QuestInfo(q, countries=quest_countries.get(str(q.get("id")), set())))
-                for q in quests
-                if not is_completed(q) and is_completable(q)
-            ]
-
-            results: list[QuestResult] = []
-            actionable = []
-
-            for q, qi in to_do:
-                if not is_enrolled(q):
-                    # Handle 401 on enroll gracefully without terminating valid quests
-                    logger.warning(f"[RUN] Quest '{qi.name}' chưa nhận được trên Discord. Bỏ qua để không ảnh hưởng các quest khác.")
-                    res = QuestResult(qi, "FAILED", "Cần nhận trên Discord")
-                    results.append(res)
-                    if on_quest_done:
-                        await on_quest_done(qi, res)
+        unaccepted = [q for q in quests if not is_enrolled(q) and not is_completed(q) and is_completable(q)]
+        if unaccepted:
+            logger.info(f"[RUN] Có {len(unaccepted)} quest chưa nhận. Bắt đầu enroll tuần tự (đa location)...")
+            for q in unaccepted:
+                if not self.running:
+                    break
+                name = get_quest_name(q)
+                logger.info(f"[RUN] [Enroll] Đang nhận quest: {name!r}...")
+                ok, status_code = await loop.run_in_executor(None, self._enroll_quest_with_status_sync, q)
+                if ok:
+                    logger.info(f"[RUN] [Enroll] ✅ Đã nhận quest: {name!r}")
                 else:
-                    actionable.append((q, qi))
+                    logger.warning(f"[RUN] [Enroll] ⚠️ Không thể tự động nhận quest {name!r} (HTTP {status_code}).")
+                    if status_code == 401:
+                        self._token_dead = True
+                        logger.warning("[RUN] [Enroll] Discord trả về 401 khi enroll. Dừng enroll để bảo vệ token.")
+                        break
+                await asyncio.sleep(1.5)
 
-            logger.info(f"[RUN] {len(actionable)} quest đã nhận sẵn sàng chạy. {len(results)} quest bị bỏ qua do chưa enroll.")
+        all_infos = [
+            QuestInfo(q, countries=quest_countries.get(str(q.get("id")), set()))
+            for q in quests
+        ]
+        if on_quests_found:
+            await on_quests_found(all_infos)
 
-            async def _run_single(q, qi, first: bool = False):
-                if not self.running: return
-                # Delay nhỏ 0.5s cho event loop thở, stagger thực sự đã được xử lý ở _run_one
-                await asyncio.sleep(0.5)
-                if not self.running: return
-                if on_quest_start: await on_quest_start(qi)
+        self.all_infos = all_infos
 
-                task_type = get_task_type(q)
-                async def _progress(pct, _qi=qi):
-                    if on_quest_progress: await on_quest_progress(_qi, pct)
+        to_do = [
+            (q, QuestInfo(q, countries=quest_countries.get(str(q.get("id")), set())))
+            for q in quests
+            if not is_completed(q) and is_completable(q)
+        ]
 
-                try:
-                    if not is_enrolled(q):
-                        enrolled, worker_quest = await loop.run_in_executor(
-                            None,
-                            self._enroll_and_refresh_sync,
-                            q,
-                        )
-                        if not enrolled:
-                            raise RuntimeError("Không enroll được quest (Cần nhận trên Discord)")
-                        q = worker_quest
-                    task_type = get_task_type(q)
+        results: list[QuestResult] = []
+        actionable = []
 
-                    if task_type in ("WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"):
-                        completed = await self.complete_video_async(q, progress_cb=_progress)
-                    elif task_type in ("PLAY_ON_DESKTOP", "PLAY_ON_DESKTOP_V2", "PLAY_ON_XBOX", "PLAY_ON_PLAYSTATION"):
-                        completed = await self.complete_platform_activity_async(q, progress_cb=_progress)
-                    elif task_type == "STREAM_ON_DESKTOP":
-                        completed = await self.complete_heartbeat_async(q, progress_cb=_progress)
-                    elif task_type == "PLAY_ACTIVITY":
-                        completed = await self.complete_activity_async(q, progress_cb=_progress)
-                    elif task_type == "ACHIEVEMENT_IN_ACTIVITY":
-                        completed = await self.complete_achievement_in_activity_async(q, progress_cb=_progress)
-                    else:
-                        raise RuntimeError(f"Chưa hỗ trợ task type {task_type or '?'}")
-                    if completed is False:
-                        if not self.running:
-                            return
-                        raise RuntimeError(f"Không hoàn thành được task type {task_type or '?'}")
-                    result = QuestResult(qi, "COMPLETED")
-                except Exception as e:
-                    result = QuestResult(qi, "FAILED", str(e))
-                results.append(result)
-                if on_quest_done: await on_quest_done(qi, result)
+        for q, qi in to_do:
+            if not is_enrolled(q):
+                logger.warning(f"[RUN] Quest '{qi.name}' chưa nhận được trên Discord. Bỏ qua để không ảnh hưởng các quest khác.")
+                res = QuestResult(qi, "FAILED", "Cần nhận trên Discord")
+                results.append(res)
+                if on_quest_done:
+                    await on_quest_done(qi, res)
+            else:
+                actionable.append((q, qi))
 
-            # PATCH MODE: Mỗi patch 7 nhiệm vụ, tối đa 7 phút sẽ mở patch tiếp theo:
-            # 1. Sau 7 phút patch hiện tại chưa xong -> vẫn mở patch tiếp theo chạy song song
-            # 2. Chưa tới 7 phút mà patch hiện tại đã xong hết -> chạy patch tiếp theo luôn
-            PATCH_SIZE = self.QUEST_BATCH_SIZE  # 7 nhiệm vụ mỗi patch
-            PATCH_DELAY = self.QUEST_BATCH_COOLDOWN_SECONDS  # 7 * 60 = 420 giây
-            STAGGER_MIN = 2.0
-            STAGGER_MAX = 5.0
-            patches = [actionable[i:i + PATCH_SIZE] for i in range(0, len(actionable), PATCH_SIZE)]
-            logger.info(
-                f"[RUN] 📦 PATCH MODE: Chia {len(actionable)} quest thành {len(patches)} patch "
-                f"({PATCH_SIZE} nhiệm vụ/patch, tối đa {int(PATCH_DELAY // 60)} phút mở patch tiếp)"
-            )
+        logger.info(f"[RUN] {len(actionable)} quest đã nhận sẵn sàng chạy. {len(results)} quest bị bỏ qua do chưa enroll.")
 
-            all_tasks: list[asyncio.Task] = []
+        async def _run_single(q, qi, first: bool = False):
+            if not self.running: return
+            startup_delay = random.uniform(1.0, 3.0)
+            logger.info(f"[RUN] Khởi động sau {startup_delay:.1f}s cho '{qi.name}'...")
+            await asyncio.sleep(startup_delay)
+            if not self.running: return
+            if on_quest_start: await on_quest_start(qi)
 
-            async def _run_one(q, qi, global_idx, start_delay_sec: float = 0.0):
-                if not self.running:
-                    return
-                if start_delay_sec > 0:
-                    steps = int(start_delay_sec * 10)
-                    for _ in range(steps):
-                        if not self.running:
-                            return
-                        await asyncio.sleep(0.1)
-                if not self.running:
-                    return
-                task_t = get_task_type(q) or "?"
-                logger.info(f"[RUN] ⚡ [{global_idx + 1}/{len(actionable)}] Bắt đầu: {qi.name} ({task_t})")
-                await _run_single(q, qi, first=(global_idx == 0))
+            task_type = get_task_type(q)
+            async def _progress(pct, _qi=qi):
+                if on_quest_progress: await on_quest_progress(_qi, pct)
 
             try:
-                global_offset = 0
-                for p_idx, patch in enumerate(patches):
-                    if not self.running:
-                        break
-                    logger.info(
-                        f"[RUN] ▶ Patch {p_idx + 1}/{len(patches)}: Khởi chạy {len(patch)} nhiệm vụ..."
+                if not is_enrolled(q):
+                    enrolled, worker_quest = await loop.run_in_executor(
+                        None,
+                        self._enroll_and_refresh_sync,
+                        q,
                     )
-                    patch_tasks: list[asyncio.Task] = []
-                    stagger_delay = 0.0
-                    for local_idx, (q, qi) in enumerate(patch):
-                        if not self.running:
-                            break
-                        if local_idx > 0:
-                            stagger_delay += random.uniform(STAGGER_MIN, STAGGER_MAX)
-                        t = asyncio.create_task(
-                            _run_one(q, qi, global_offset + local_idx, start_delay_sec=stagger_delay)
-                        )
-                        patch_tasks.append(t)
-                        all_tasks.append(t)
+                    if enrolled is None:
+                        self._token_dead = True
+                        self.running = False
+                        raise RuntimeError("Token đã hết hạn giữa phiên (HTTP 401)")
+                    if not enrolled:
+                        raise RuntimeError("Không enroll được quest (Cần nhận trên Discord)")
+                    q = worker_quest
 
-                    global_offset += len(patch)
+                if is_completed(q):
+                    result = QuestResult(qi, "COMPLETED")
+                    results.append(result)
+                    if on_quest_done: await on_quest_done(qi, result)
+                    return
 
-                    # Nếu còn patch tiếp theo: chờ patch hiện tại xong hết HOẶC đủ 7 phút (cái nào đến trước)
-                    if p_idx < len(patches) - 1 and patch_tasks and self.running:
-                        deadline = loop.time() + PATCH_DELAY
-                        while self.running:
-                            pending = [t for t in patch_tasks if not t.done()]
-                            if not pending:
-                                logger.info(
-                                    f"[RUN] ✅ Patch {p_idx + 1}/{len(patches)} đã xong sớm — bắt đầu Patch {p_idx + 2} luôn!"
-                                )
-                                break
-                            remaining = deadline - loop.time()
-                            if remaining <= 0:
-                                logger.info(
-                                    f"[RUN] ⏰ Đã đủ {int(PATCH_DELAY // 60)} phút (Patch {p_idx + 1} còn {len(pending)} quest chưa xong) — mở tiếp Patch {p_idx + 2} chạy song song!"
-                                )
-                                break
-                            await asyncio.wait(
-                                pending,
-                                timeout=min(1.0, remaining),
-                                return_when=asyncio.ALL_COMPLETED,
-                            )
+                task_type = get_task_type(q)
 
-                # Chờ toàn bộ nhiệm vụ ở tất cả các patch hoàn tất
-                if all_tasks:
-                    await asyncio.gather(*all_tasks, return_exceptions=True)
-            except asyncio.CancelledError:
-                logger.info("[RUN] Phiên chạy quest đã bị dừng. Đang hủy các tác vụ con...")
-                for t in all_tasks:
-                    if not t.done():
-                        t.cancel()
-                raise
+                if task_type in ("WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"):
+                    completed = await self.complete_video_async(q, progress_cb=_progress)
+                elif task_type in ("PLAY_ON_DESKTOP", "PLAY_ON_DESKTOP_V2", "STREAM_ON_DESKTOP"):
+                    completed = await self.complete_heartbeat_async(q, progress_cb=_progress)
+                elif task_type in ("PLAY_ON_XBOX", "PLAY_ON_PLAYSTATION"):
+                    completed = await self.complete_platform_activity_async(q, progress_cb=_progress)
+                elif task_type == "PLAY_ACTIVITY":
+                    completed = await self.complete_activity_async(q, progress_cb=_progress)
+                elif task_type == "ACHIEVEMENT_IN_ACTIVITY":
+                    completed = await self.complete_achievement_in_activity_async(q, progress_cb=_progress)
+                else:
+                    raise RuntimeError(f"Chưa hỗ trợ task type {task_type or '?'}")
+                if completed is False:
+                    if not self.running:
+                        return
+                    raise RuntimeError(f"Không hoàn thành được task type {task_type or '?'}")
+                result = QuestResult(qi, "COMPLETED")
+            except Exception as e:
+                result = QuestResult(qi, "FAILED", str(e))
+            results.append(result)
+            if on_quest_done: await on_quest_done(qi, result)
 
-        finally:
-            await gw_session.close()
+        PATCH_SIZE = 6
+        PATCH_DELAY = 7 * 60
+
+        patches = [actionable[i:i + PATCH_SIZE] for i in range(0, len(actionable), PATCH_SIZE)]
+        logger.info(f"[RUN] 🚀 PATCH MODE: {len(actionable)} quest chia thành {len(patches)} patch (mỗi patch {PATCH_SIZE}, cách nhau {PATCH_DELAY // 60} phút)")
+
+        all_tasks: list[asyncio.Task] = []
+
+        async def _run_one(q, qi, global_idx):
+            if not self.running: return
+            task_t = get_task_type(q) or "?"
+            logger.info(f"[RUN] ⚡ [{global_idx + 1}/{len(actionable)}] Bắt đầu: {qi.name} ({task_t})")
+            await _run_single(q, qi, first=(global_idx == 0))
+
+        try:
+            for patch_idx, patch in enumerate(patches):
+                if not self.running: break
+                base_idx = patch_idx * PATCH_SIZE
+                logger.info(f"[RUN] 📦 Bung Patch {patch_idx + 1}/{len(patches)}: {len(patch)} quest (quest #{base_idx + 1}-{base_idx + len(patch)})")
+                for j, (q, qi) in enumerate(patch):
+                    if not self.running: break
+                    t = asyncio.create_task(_run_one(q, qi, base_idx + j))
+                    all_tasks.append(t)
+
+                if patch_idx < len(patches) - 1 and self.running:
+                    logger.info(f"[RUN] ⏳ Chờ {PATCH_DELAY // 60} phút trước khi bung Patch {patch_idx + 2}...")
+                    for _ in range(PATCH_DELAY):
+                        if not self.running: break
+                        await asyncio.sleep(1)
+
+            if all_tasks:
+                await asyncio.gather(*all_tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            logger.info("[RUN] Phiên chạy quest đã bị dừng. Đang hủy các tác vụ con...")
+            for t in all_tasks:
+                if not t.done():
+                    t.cancel()
+            raise
 
         if on_all_done: await on_all_done(all_infos, results)
         self.running = False
@@ -1271,114 +1409,30 @@ class QuestSession:
         self.dm_messages.clear()
         self.discord_user = None
 
-# ── Gateway Touch & Persistent Gateway ───────────────────────────────────────
+# ── Gateway Touch & Game Presence ────────────────────────────────────────────
 _GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
+_gateway_touch_lock: Optional[asyncio.Lock] = None
+_gateway_touch_last: float = 0.0
+_GATEWAY_TOUCH_MIN_GAP: float = 5.0
 
-class PersistentGateway:
-    """Giữ kết nối WebSocket Discord Gateway (có heartbeat) trong suốt lúc quét & enroll."""
-    def __init__(self, token: str, build_num: int):
-        self.token = token
-        self.build_num = build_num or 670026
-        self._ws = None
-        self._task: Optional[asyncio.Task] = None
-        self._hb_task: Optional[asyncio.Task] = None
-        self._ready_event = asyncio.Event()
-        self._ready_ok = False
-        self._seq: Optional[int] = None
-        self._closed = False
-
-    async def start(self, timeout: float = 20.0) -> bool:
-        self._task = asyncio.create_task(self._run())
-        try:
-            await asyncio.wait_for(self._ready_event.wait(), timeout=timeout)
-            return self._ready_ok
-        except asyncio.TimeoutError:
-            return False
-
-    async def _run(self):
-        props = {
-            "os": "Windows", "browser": "Discord Client", "device": "",
-            "system_locale": "en-US", "browser_user_agent": DESKTOP_UA,
-            "browser_version": "32.2.7", "os_version": "10.0.26100",
-            "referrer": "", "referring_domain": "",
-            "referrer_current": "", "referring_domain_current": "",
-            "release_channel": "stable", "client_build_number": self.build_num,
-            "client_event_source": None,
-        }
-        try:
-            async with websockets.connect(
-                _GATEWAY_URL,
-                additional_headers={"User-Agent": DESKTOP_UA},
-                origin="https://discord.com",
-                user_agent_header=None,
-                compression=None,
-                ping_interval=None, ping_timeout=None,
-                open_timeout=12, close_timeout=5,
-            ) as ws:
-                self._ws = ws
-                raw = await asyncio.wait_for(ws.recv(), timeout=10)
-                hello = json.loads(raw)
-                if hello.get("op") != 10:
-                    self._ready_event.set()
-                    return
-                hb_interval = float(hello.get("d", {}).get("heartbeat_interval", 41250)) / 1000.0
-
-                async def _hb_loop():
-                    await asyncio.sleep(random.uniform(1.0, min(5.0, hb_interval)))
-                    while not self._closed:
-                        try:
-                            await ws.send(json.dumps({"op": 1, "d": self._seq}))
-                        except Exception:
-                            break
-                        await asyncio.sleep(hb_interval)
-
-                self._hb_task = asyncio.create_task(_hb_loop())
-                identify = {
-                    "op": 2,
-                    "d": {
-                        "token": self.token,
-                        "properties": props,
-                        "presence": {"status": "online", "since": 0, "activities": [], "afk": False},
-                        "compress": False,
-                    },
-                }
-                await ws.send(json.dumps(identify))
-
-                async for frame in ws:
-                    if self._closed:
-                        break
-                    data = json.loads(frame)
-                    if data.get("s") is not None:
-                        self._seq = data["s"]
-                    op, t = data.get("op"), data.get("t")
-                    if op == 0 and t == "READY":
-                        self._ready_ok = True
-                        self._ready_event.set()
-                    elif op == 1:
-                        await ws.send(json.dumps({"op": 1, "d": self._seq}))
-                    elif op == 9:
-                        self._ready_event.set()
-                        break
-        except Exception as e:
-            logger.debug(f"[GATEWAY] Persistent gateway kết thúc: {e}")
-        finally:
-            self._ready_event.set()
-            if self._hb_task and not self._hb_task.done():
-                self._hb_task.cancel()
-
-    async def close(self):
-        self._closed = True
-        if self._hb_task and not self._hb_task.done():
-            self._hb_task.cancel()
-        if self._ws is not None:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
-        if self._task and not self._task.done():
-            self._task.cancel()
+def _get_gateway_lock() -> asyncio.Lock:
+    global _gateway_touch_lock
+    if _gateway_touch_lock is None:
+        _gateway_touch_lock = asyncio.Lock()
+    return _gateway_touch_lock
 
 async def gateway_touch(token: str, timeout: int = 45, force_enroll_ids: Optional[list] = None) -> bool:
+    global _gateway_touch_last
+    lock = _get_gateway_lock()
+    async with lock:
+        now = asyncio.get_event_loop().time()
+        wait = _GATEWAY_TOUCH_MIN_GAP - (now - _gateway_touch_last)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _gateway_touch_last = asyncio.get_event_loop().time()
+        return await _gateway_touch_inner(token, timeout, force_enroll_ids)
+
+async def _gateway_touch_inner(token: str, timeout: int = 45, force_enroll_ids: Optional[list] = None) -> bool:
     gateway_url = os.getenv("GATEWAY_TOUCH_URL", "").strip()
     gw_secret = os.getenv("GATEWAY_TOUCH_SECRET", "coc-gateway-secret").strip()
 
@@ -1421,7 +1475,7 @@ async def gateway_touch(token: str, timeout: int = 45, force_enroll_ids: Optiona
                 if _r.status == 200:
                     _d = await _r.json()
                     base = _d.get("url", "wss://gateway.discord.gg")
-                    gw_url = f"{base}?v=10&encoding=json"
+                    gw_url = f"{base}?v=9&encoding=json"
                     logger.info(f"[GATEWAY] Gateway URL: {gw_url}")
     except Exception as _e:
         logger.warning(f"[GATEWAY] Không lấy được gateway URL: {_e} — dùng mặc định")
@@ -1433,7 +1487,8 @@ async def gateway_touch(token: str, timeout: int = 45, force_enroll_ids: Optiona
                                       user_agent_header=None,
                                       compression=None,
                                       ping_interval=None, ping_timeout=None,
-                                      open_timeout=12, close_timeout=5) as ws:
+                                      open_timeout=12, close_timeout=5,
+                                      max_size=16 * 1024 * 1024) as ws:
             raw = await asyncio.wait_for(ws.recv(), timeout=10)
             hello = json.loads(raw)
             if hello.get("op") != 10:
@@ -1474,6 +1529,135 @@ async def gateway_touch(token: str, timeout: int = 45, force_enroll_ids: Optiona
     except Exception as e:
         logger.error(f"[GATEWAY] Lỗi kết nối: {type(e).__name__}: {e}")
         return False
+
+async def _maintain_game_presence(
+    token: str,
+    app_id: str,
+    game_name: str,
+    stop_event: asyncio.Event,
+    build_number: int = 670026,
+) -> None:
+    """Mở WebSocket gửi Gateway Opcode 3 ('Playing <game>') và duy trì heartbeat trong khi chạy quest game."""
+    global _gateway_touch_last
+    _UA = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "discord/1.0.9175 Chrome/128.0.6613.186 "
+        "Electron/32.2.7 Safari/537.36"
+    )
+    _IDENTIFY_PROPS = {
+        "os": "Windows",
+        "browser": "Discord Client",
+        "device": "",
+        "system_locale": "en-US",
+        "browser_user_agent": _UA,
+        "browser_version": "32.2.7",
+        "os_version": "10.0.26100",
+        "client_build_number": build_number,
+        "client_event_source": None,
+    }
+    app_id_int: Optional[int] = int(app_id) if app_id and app_id.isdigit() else None
+    presence_activity: Dict[str, Any] = {
+        "type": 0,
+        "name": game_name,
+        "timestamps": {"start": int(time.time() * 1000)},
+    }
+    if app_id_int:
+        presence_activity["application_id"] = app_id_int
+
+    lock = _get_gateway_lock()
+    async with lock:
+        now = asyncio.get_event_loop().time()
+        gap = _GATEWAY_TOUCH_MIN_GAP - (now - _gateway_touch_last)
+        if gap > 0:
+            await asyncio.sleep(gap)
+        _gateway_touch_last = asyncio.get_event_loop().time()
+
+    if stop_event.is_set():
+        return
+
+    try:
+        async with websockets.connect(
+            "wss://gateway.discord.gg/?v=9&encoding=json",
+            additional_headers={"User-Agent": _UA},
+            origin="https://discord.com",
+            user_agent_header=None,
+            compression=None,
+            ping_interval=None,
+            ping_timeout=None,
+            open_timeout=12,
+            close_timeout=5,
+            max_size=16 * 1024 * 1024,
+        ) as ws:
+            raw = await asyncio.wait_for(ws.recv(), timeout=10)
+            hello = json.loads(raw)
+            if hello.get("op") != 10:
+                return
+            gw_heartbeat_interval = hello["d"]["heartbeat_interval"] / 1000.0
+
+            await ws.send(json.dumps({
+                "op": 2,
+                "d": {
+                    "token": token,
+                    "properties": _IDENTIFY_PROPS,
+                    "presence": {
+                        "status": "online",
+                        "since": 0,
+                        "activities": [presence_activity],
+                        "afk": False,
+                    },
+                    "compress": False,
+                },
+            }))
+
+            deadline = asyncio.get_event_loop().time() + 20
+            ready = False
+            while asyncio.get_event_loop().time() < deadline and not stop_event.is_set():
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                except asyncio.TimeoutError:
+                    break
+                data = json.loads(raw)
+                if data.get("op") == 0 and data.get("t") == "READY":
+                    ready = True
+                    break
+                if data.get("op") == 9:
+                    return
+
+            if not ready or stop_event.is_set():
+                return
+
+            await ws.send(json.dumps({
+                "op": 3,
+                "d": {
+                    "status": "online",
+                    "since": 0,
+                    "afk": False,
+                    "activities": [presence_activity],
+                },
+            }))
+            logger.info(f"[PRESENCE] Đã bật trạng thái đang chơi: {game_name} (app_id={app_id})")
+
+            last_hb = asyncio.get_event_loop().time()
+            while not stop_event.is_set():
+                now = asyncio.get_event_loop().time()
+                if now - last_hb >= gw_heartbeat_interval:
+                    try:
+                        await ws.send(json.dumps({"op": 1, "d": None}))
+                        last_hb = now
+                    except Exception:
+                        break
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                    data = json.loads(raw)
+                    if data.get("op") == 9:
+                        break
+                except asyncio.TimeoutError:
+                    pass
+                except Exception:
+                    break
+    except Exception as _pres_err:
+        logger.debug(f"[PRESENCE] Lỗi phiên game presence: {_pres_err}")
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  BOT CHÍNH
@@ -1560,7 +1744,6 @@ async def on_guild_remove(guild):
 #  SLASH COMMANDS
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Quest
 @tree.command(name="setquestchannel", description="Đặt kênh để gửi panel quest (Admin only)")
 @app_commands.checks.has_permissions(administrator=True)
 async def setquestchannel(interaction: discord.Interaction, channel: discord.TextChannel):
@@ -1699,12 +1882,9 @@ class MethodSelectContainer(discord.ui.Container):
     def __init__(self):
         super().__init__()
 
-    @_row.button(label="Auto Quest bằng Token", style=discord.ButtonStyle.primary, emoji=EMOJIS['key'], custom_id="method:token", disabled=True)
+    @_row.button(label="Auto Quest bằng Token", style=discord.ButtonStyle.primary, emoji=EMOJIS['key'], custom_id="method:token")
     async def by_token(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.send_message(
-            view=_simple_panel(f"{EMOJIS['locked']} Tạm khóa", "Chức năng Auto Quest bằng Token hiện đang bị vô hiệu hóa.", discord.Color.orange()),
-            ephemeral=True,
-        )
+        await interaction.response.send_modal(TokenModalQuest())
 
     @_row.button(label="Auto Quest bằng QR", style=discord.ButtonStyle.success, emoji=EMOJIS['phone'], custom_id="method:qr")
     async def by_qr(self, interaction: discord.Interaction, button: Button):
@@ -1765,163 +1945,72 @@ class TokenModalQuest(Modal, title="Nhập Token Discord"):
             except Exception:
                 pass
 
-# ── NoneCap hCaptcha Solver & QR Flow ────────────────────────────────────────
-QR_DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36"
+# ── QR Flow ──────────────────────────────────────────────────────────────────
+async def _solve_hcaptcha(sitekey: str, rqdata: str, rqtoken: str) -> tuple[Optional[str], Optional[str]]:
+    if not NONECAP_API_KEY:
+        return None, None
 
-def _build_nonecap_payload(sitekey: str, rqdata: str = "", url: str = "https://discord.com", user_agent: str = "") -> dict:
+    headers = {
+        "Authorization": f"Bearer {NONECAP_API_KEY}",
+        "Content-Type": "application/json",
+    }
     payload: Dict[str, Any] = {
         "type": "hcaptcha_enterprise" if rqdata else "hcaptcha",
         "sitekey": sitekey,
-        "url": url,
+        "url": "https://discord.com",
     }
     if rqdata:
         payload["rqdata"] = rqdata
-    if user_agent:
-        payload["user_agent"] = user_agent
-    return payload
 
-def _report_nonecap_feedback_sync(solve_id: Optional[str], outcome: str = "rejected", reason: str = "") -> None:
-    if not NONECAP_API_KEY or not solve_id:
-        return
-    try:
-        item: Dict[str, Any] = {"solve_id": solve_id, "outcome": outcome}
-        if reason:
-            item["reason"] = reason[:512]
-        requests.post(
-            f"{NONECAP_API_BASE}/feedback",
-            headers={
-                "Authorization": f"Bearer {NONECAP_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={"feedback": [item]},
-            timeout=10,
-        )
-    except Exception:
-        pass
-
-async def _report_nonecap_feedback(solve_id: Optional[str], outcome: str = "rejected", reason: str = "") -> None:
-    if not NONECAP_API_KEY or not solve_id:
-        return
-    try:
-        item: Dict[str, Any] = {"solve_id": solve_id, "outcome": outcome}
-        if reason:
-            item["reason"] = reason[:512]
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as sess:
-            await sess.post(
-                f"{NONECAP_API_BASE}/feedback",
-                headers={
-                    "Authorization": f"Bearer {NONECAP_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={"feedback": [item]},
-            )
-    except Exception:
-        pass
-
-def _solve_hcaptcha_nonecap_sync(
-    sitekey: str,
-    rqdata: str = "",
-    url: str = "https://discord.com",
-    user_agent: str = "",
-) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    if not NONECAP_API_KEY or not sitekey:
-        return None, None, None
-    headers = {
-        "Authorization": f"Bearer {NONECAP_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = _build_nonecap_payload(sitekey=sitekey, rqdata=rqdata, url=url, user_agent=user_agent)
-    try:
-        r = requests.post(f"{NONECAP_API_BASE}/solves", params={"wait": 30}, headers=headers, json=payload, timeout=45)
-        try:
-            solve = r.json()
-        except Exception:
-            logger.warning(f"[NoneCap] Phản hồi không phải JSON (HTTP {r.status_code})")
-            return None, None, None
-
-        if r.status_code not in (200, 201, 202):
-            err = solve.get("error") or {}
-            logger.warning(f"[NoneCap] Lỗi tạo solve HTTP {r.status_code}: {err.get('code')} - {err.get('message')}")
-            return None, None, None
-
-        solve_id = solve.get("id")
-        polls = 0
-        while (r.status_code == 202 or solve.get("status") in ("pending", "queued", "solving", "processing")) and solve_id and polls < 4:
-            polls += 1
-            r = requests.get(f"{NONECAP_API_BASE}/solves/{solve_id}", params={"wait": 30}, headers=headers, timeout=45)
-            try:
-                solve = r.json()
-            except Exception:
-                return None, None, solve_id
-            if r.status_code not in (200, 202):
-                err = solve.get("error") or {}
-                logger.warning(f"[NoneCap] Lỗi poll solve {solve_id} HTTP {r.status_code}: {err.get('code')} - {err.get('message')}")
-                return None, None, solve_id
-
-        token = solve.get("token")
-        if token:
-            return str(token), solve.get("user_agent"), solve_id
-        err = solve.get("error") or {}
-        logger.warning(f"[NoneCap] Solve {solve_id} thất bại (status={solve.get('status')}): {err.get('code')} - {err.get('message')}")
-        return None, None, solve_id
-    except Exception as e:
-        logger.warning(f"[NoneCap] Lỗi kết nối: {e}")
-        return None, None, None
-
-async def _solve_hcaptcha(
-    sitekey: str,
-    rqdata: str = "",
-    rqtoken: str = "",
-    url: str = "https://discord.com",
-    user_agent: str = QR_DEFAULT_UA,
-) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    if not NONECAP_API_KEY or not sitekey:
-        return None, None, None
-    headers = {
-        "Authorization": f"Bearer {NONECAP_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = _build_nonecap_payload(sitekey=sitekey, rqdata=rqdata, url=url, user_agent=user_agent)
-    timeout = aiohttp.ClientTimeout(total=45)
+    timeout = aiohttp.ClientTimeout(total=120)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as sess:
-            async with sess.post(f"{NONECAP_API_BASE}/solves", params={"wait": 30}, headers=headers, json=payload) as r:
-                status_code = r.status
-                solve = await r.json(content_type=None)
+            async with sess.post(f"{NONECAP_API_BASE}/solves?wait=90", json=payload, headers=headers) as r:
+                data = await r.json(content_type=None)
+                if r.status >= 400:
+                    logger.error(f"[NoneCap] HTTP {r.status}: {data}")
+                    return None, None
 
-            if status_code not in (200, 201, 202):
-                err = (solve or {}).get("error") or {}
-                logger.warning(f"[NoneCap] Lỗi tạo solve HTTP {status_code}: {err.get('code')} - {err.get('message')}")
-                return None, None, None
-
-            solve_id = (solve or {}).get("id")
-            polls = 0
-            while (status_code == 202 or (solve or {}).get("status") in ("pending", "queued", "solving", "processing")) and solve_id and polls < 4:
-                polls += 1
-                async with sess.get(f"{NONECAP_API_BASE}/solves/{solve_id}", params={"wait": 30}, headers=headers) as r:
-                    status_code = r.status
-                    solve = await r.json(content_type=None)
-                if status_code not in (200, 202):
-                    err = (solve or {}).get("error") or {}
-                    logger.warning(f"[NoneCap] Lỗi poll solve {solve_id} HTTP {status_code}: {err.get('code')} - {err.get('message')}")
-                    return None, None, solve_id
-
-            token = (solve or {}).get("token")
+            token = data.get("token")
             if token:
-                return str(token), (solve or {}).get("user_agent"), solve_id
-            err = (solve or {}).get("error") or {}
-            logger.warning(f"[NoneCap] Solve {solve_id} thất bại (status={(solve or {}).get('status')}): {err.get('code')} - {err.get('message')}")
-            return None, None, solve_id
+                return token, data.get("user_agent")
+
+            status = str(data.get("status", "")).lower()
+            if status in ("failed", "cancelled", "expired", "error"):
+                logger.error(f"[NoneCap] Solve thất bại: {data.get('error') or data}")
+                return None, None
+
+            solve_id = data.get("id")
+            if not solve_id:
+                logger.error(f"[NoneCap] Không nhận được solve id: {data}")
+                return None, None
+
+            for _ in range(10):
+                async with sess.get(f"{NONECAP_API_BASE}/solves/{solve_id}?wait=30", headers=headers) as r:
+                    result = await r.json(content_type=None)
+                    if r.status >= 400:
+                        logger.error(f"[NoneCap] Poll HTTP {r.status}: {result}")
+                        return None, None
+
+                token = result.get("token")
+                if token:
+                    return token, result.get("user_agent")
+
+                status = str(result.get("status", "")).lower()
+                if status in ("failed", "cancelled", "expired", "error"):
+                    logger.error(f"[NoneCap] Poll thất bại: {result.get('error') or result}")
+                    return None, None
+
+                await asyncio.sleep(2)
     except Exception as e:
-        logger.warning(f"[NoneCap] Lỗi kết nối: {e}")
-        return None, None, None
+        logger.error(f"[NoneCap] Lỗi gọi API: {type(e).__name__}: {e}")
+    return None, None
 
 async def _exchange_ticket(
     ticket: str,
     captcha_key: str = "",
     captcha_rqtoken: str = "",
-    user_agent: str = "",
+    user_agent: Optional[str] = None,
 ) -> tuple[int, dict]:
     body: Dict[str, Any] = {"ticket": ticket}
     if captcha_key:
@@ -1930,7 +2019,7 @@ async def _exchange_ticket(
         body["captcha_rqtoken"] = captcha_rqtoken
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": user_agent or QR_DEFAULT_UA,
+        "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36",
         "Origin": "https://discord.com",
         "Referer": "https://discord.com/",
         "X-Discord-Locale": "en-US",
@@ -1938,11 +2027,7 @@ async def _exchange_ticket(
     }
     async with CurlSession(impersonate="chrome124") as sess:
         resp = await sess.post("https://discord.com/api/v9/users/@me/remote-auth/login", json=body, headers=headers)
-        try:
-            payload = resp.json()
-        except Exception:
-            payload = {"message": (resp.text or "")[:300]}
-        return resp.status_code, payload if isinstance(payload, dict) else {"message": str(payload)}
+        return resp.status_code, resp.json()
 
 async def _qr_flow_bg(interaction: discord.Interaction):
     uid = interaction.user.id
@@ -2036,24 +2121,15 @@ async def _qr_flow_bg(interaction: discord.Interaction):
                             rqdata = data.get("captcha_rqdata", "")
                             rqtoken = data.get("captcha_rqtoken", "")
                             if not NONECAP_API_KEY:
-                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['locked']} Cần CAPTCHA", "Hệ thống cần xác minh captcha lần này. Vui lòng thử lại sau.", discord.Color.orange()), ephemeral=True)
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['locked']} Cần CAPTCHA", "Chrome fingerprint không đủ bypass captcha lần này.\nThêm secret **NONECAP_API_KEY** (nonecap.com) để tự động giải.", discord.Color.orange()), ephemeral=True)
                                 return
-                            # Gửi thông báo song song để không tốn thêm thời gian chờ trước khi giải captcha
-                            asyncio.create_task(
-                                interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "Đang xử lý (5–30 giây)...", discord.Color.blurple()), ephemeral=True)
-                            )
-                            captcha_token, solved_ua, solve_id = await _solve_hcaptcha(
-                                sitekey, rqdata, rqtoken, url="https://discord.com", user_agent=QR_DEFAULT_UA
-                            )
+                            await interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "NoneCap đang xử lý...", discord.Color.blurple()), ephemeral=True)
+                            captcha_token, solved_ua = await _solve_hcaptcha(sitekey, rqdata, rqtoken)
                             if not captcha_token:
-                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Captcha thất bại", "Không giải được captcha. Vui lòng thử lại sau.", discord.Color.red()), ephemeral=True)
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Captcha thất bại", "NoneCap không giải được. Kiểm tra NONECAP_API_KEY và số dư.", discord.Color.red()), ephemeral=True)
                                 return
-                            status, data = await _exchange_ticket(
-                                ticket, captcha_token, captcha_rqtoken=rqtoken, user_agent=solved_ua or QR_DEFAULT_UA
-                            )
+                            status, data = await _exchange_ticket(ticket, captcha_token, rqtoken, solved_ua)
                             logger.info(f"[QR Auth] captcha retry status={status}")
-                            if status == 400 and data.get("captcha_key") == ["captcha-required"]:
-                                await _report_nonecap_feedback(solve_id, "rejected", "discord-qr-captcha-rejected")
                         enc_token = data.get("encrypted_token")
                         if not enc_token:
                             err_msg = data.get("message", str(data))
@@ -2100,18 +2176,7 @@ class PanelContainer(discord.ui.Container):
 
     @_row.button(label="Auto Quest", style=discord.ButtonStyle.primary, emoji=EMOJIS['gamepad'], custom_id="coc:auto_quest")
     async def auto_quest(self, interaction: discord.Interaction, button: Button):
-        try:
-            await interaction.response.send_message(view=MethodSelectView(), ephemeral=True)
-        except discord.errors.HTTPException as e:
-            if e.status == 429:
-                logger.warning(f"[Panel] 429 rate limit khi gửi MethodSelectView, thử followup sau 2s...")
-                await asyncio.sleep(2)
-                try:
-                    await interaction.followup.send(view=MethodSelectView(), ephemeral=True)
-                except Exception:
-                    pass
-            else:
-                raise
+        await interaction.response.send_message(view=MethodSelectView(), ephemeral=True)
 
     @_row.button(label="Status", style=discord.ButtonStyle.secondary, emoji=EMOJIS['chart'], custom_id="coc:status")
     async def status(self, interaction: discord.Interaction, button: Button):
@@ -2247,11 +2312,20 @@ async def run_quest_session(session: QuestSession, user: discord.User):
         await safe_edit3()
 
     async def on_all_done(infos, final_results):
-        record_history(user, final_results, infos)
         for m in [msg1, msg2, msg3]:
             if m:
                 try: await m.delete()
                 except Exception: pass
+        if session._token_dead and not infos and not final_results:
+            try:
+                await user.send(view=_simple_panel(
+                    f"{EMOJIS['red_cross']} Token đã hết hạn",
+                    "Discord trả về lỗi xác thực (401/403) khi quét nhiệm vụ.\nVui lòng lấy lại token mới hoặc đăng nhập lại bằng QR.",
+                    discord.Color.red()
+                ))
+            except Exception: pass
+            return
+        record_history(user, final_results, infos)
         try:
             await user.send(view=build_final_v2(user, infos, final_results))
         except Exception: pass
@@ -2375,16 +2449,13 @@ def build_log_v2(user: discord.User, results: list, all_infos: list, stopped: bo
 
     if stopped:
         title = f"## {EMOJIS['stop']} {user.display_name} — Đã dừng giữa chừng\n**{len(comp)}/{pending_total}** quest hoàn thành trong phiên này"
-        colour = 0xFFA500
         body = "\n".join(f"{EMOJIS['green_check']} {r.info.name}" for r in comp)
         body = body if body else "*Chưa hoàn thành quest nào trước khi dừng*"
     elif not results:
         title = f"## {EMOJIS['green_check']} {user.display_name} — Không có quest cần làm\n**{grand_done}/{grand_total}** quest đã hoàn thành từ trước"
-        colour = 0x5865F2
         body = "*Tất cả quest đã được xử lý từ trước.*"
     else:
         title = f"## {EMOJIS['rewards']} {user.display_name} — Hoàn thành!\n{EMOJIS['cupgold']} **{len(comp)}/{len(results)}** quest thành công • Tổng: **{grand_done}/{grand_total}**"
-        colour = 0x00FF88
         lines = [f"{EMOJIS['green_check']} {r.info.name}" for r in comp]
         lines += [f"{EMOJIS['red_cross']} {r.info.name}" for r in fail]
         body = "\n".join(lines) if lines else "*Chưa xử lý quest nào trong phiên này*"
@@ -2402,7 +2473,7 @@ def build_log_v2(user: discord.User, results: list, all_infos: list, stopped: bo
 # ─────────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     if not BOT_TOKEN:
-        print("❌ Thiếu DISCORD_BOT_TOKEN trong .env!")
+        print("❌ Thiếu DISCORD_BOT_TOKEN trong biến môi trường!")
     else:
         print("""
 ╔════════════════════════════════════════╗
