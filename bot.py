@@ -41,8 +41,163 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN") or os.getenv("TOKEN", "")
-NONECAP_API_KEY = (os.getenv("NONECAP_API_KEY") or os.getenv("NONECAP_KEY", "")).strip()
 NONECAP_API_BASE = "https://api.nonecap.com/v1"
+
+def _mask_key(key: str) -> str:
+    if len(key) <= 10:
+        return "***"
+    return f"{key[:8]}...{key[-4:]}"
+
+def _load_nonecap_keys() -> List[str]:
+    raw_entries: List[str] = []
+    for env_name in ("NONECAP_API_KEYS", "NONECAP_API_KEY", "NONECAP_KEY"):
+        val = os.getenv(env_name, "").strip()
+        if val:
+            raw_entries.append(val)
+
+    numbered: List[tuple[int, str]] = []
+    for k, v in os.environ.items():
+        m = re.match(r"^NONECAP_API_KEY_(\d+)$", k)
+        if m and v.strip():
+            numbered.append((int(m.group(1)), v.strip()))
+    for _, val in sorted(numbered, key=lambda x: x[0]):
+        raw_entries.append(val)
+
+    keys: List[str] = []
+    seen: Set[str] = set()
+    for entry in raw_entries:
+        for part in re.split(r"[,;\n\r\s]+", entry):
+            cleaned = part.strip().strip('"').strip("'")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
+    return keys
+
+class NoneCapKeyPool:
+    def __init__(self, keys: List[str]):
+        self.keys: List[str] = list(keys)
+        self._index: int = 0
+        self._lock: Optional[asyncio.Lock] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    def has_keys(self) -> bool:
+        return len(self.keys) > 0
+
+    @staticmethod
+    def _parse_quota(data: Any) -> tuple[bool, str]:
+        if not isinstance(data, dict):
+            return True, "unknown_response"
+
+        credits_val = _get(data, "credits_balance", "credits", "balance")
+        plan = data.get("plan") if isinstance(data.get("plan"), dict) else None
+        remaining_today = plan.get("remaining_today") if plan else None
+
+        has_quota_field = False
+        details: List[str] = []
+
+        if remaining_today is not None:
+            has_quota_field = True
+            try:
+                rem_num = float(remaining_today)
+                details.append(f"remaining_today={int(rem_num) if rem_num.is_integer() else rem_num}")
+                if rem_num > 0:
+                    if credits_val is not None:
+                        details.append(f"credits={credits_val}")
+                    return True, ", ".join(details)
+            except (TypeError, ValueError):
+                pass
+
+        if credits_val is not None:
+            has_quota_field = True
+            try:
+                cred_num = float(credits_val)
+                details.append(f"credits_balance={cred_num:g}")
+                if cred_num > 0:
+                    return True, ", ".join(details)
+            except (TypeError, ValueError):
+                pass
+
+        if has_quota_field:
+            return False, ", ".join(details) or "out_of_credits"
+        return True, "no_quota_field_assume_ok"
+
+    async def check_key_credits(self, api_key: str) -> tuple[Optional[bool], str]:
+        """Kiểm tra credit/lượt giải còn lại của 1 key qua GET /v1/me."""
+        headers = {"Authorization": f"Bearer {api_key}"}
+        timeout = aiohttp.ClientTimeout(total=10)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.get(f"{NONECAP_API_BASE}/me", headers=headers) as r:
+                    if r.status in (401, 403):
+                        return False, f"HTTP {r.status} (key không hợp lệ)"
+                    if r.status == 402:
+                        return False, "HTTP 402 (hết credit)"
+                    if r.status >= 400:
+                        return None, f"HTTP {r.status}"
+                    data = await r.json(content_type=None)
+                    return self._parse_quota(data)
+        except Exception as e:
+            return None, f"Lỗi mạng: {type(e).__name__}: {e}"
+
+    async def select_active_key(self, exclude: Optional[Set[str]] = None) -> Optional[str]:
+        """
+        Kiểm tra key đang dùng trước; nếu còn credit thì dùng tiếp,
+        nếu hết credit hoặc lỗi auth thì xoay sang kiểm tra các key còn lại.
+        """
+        if not self.keys:
+            return None
+
+        excluded = exclude or set()
+        async with self._get_lock():
+            total = len(self.keys)
+            fallback_network_key: Optional[str] = None
+
+            for offset in range(total):
+                idx = (self._index + offset) % total
+                candidate = self.keys[idx]
+                if candidate in excluded:
+                    continue
+
+                ok, detail = await self.check_key_credits(candidate)
+                if ok is True:
+                    if offset > 0:
+                        logger.info(
+                            f"[NoneCap] 🔄 Đã xoay sang Key #{idx + 1}/{total} ({_mask_key(candidate)}) — còn khả dụng ({detail})"
+                        )
+                    else:
+                        logger.info(
+                            f"[NoneCap] ✅ Key #{idx + 1}/{total} ({_mask_key(candidate)}) đang dùng còn khả dụng ({detail})"
+                        )
+                    self._index = idx
+                    return candidate
+
+                if ok is False:
+                    logger.warning(
+                        f"[NoneCap] ⚠️ Key #{idx + 1}/{total} ({_mask_key(candidate)}) hết credit/không hợp lệ ({detail}) — thử key khác..."
+                    )
+                    continue
+
+                logger.warning(
+                    f"[NoneCap] ⚠️ Không kiểm tra được Key #{idx + 1}/{total} ({_mask_key(candidate)}): {detail}"
+                )
+                if fallback_network_key is None:
+                    fallback_network_key = candidate
+
+            if fallback_network_key is not None:
+                self._index = self.keys.index(fallback_network_key)
+                logger.info(
+                    f"[NoneCap] Dùng tạm Key #{self._index + 1}/{total} ({_mask_key(fallback_network_key)}) do lỗi mạng khi check /v1/me"
+                )
+                return fallback_network_key
+
+            logger.error(f"[NoneCap] ❌ Tất cả {total} API key NoneCap đều đã hết credit hoặc không hợp lệ!")
+            return None
+
+nonecap_pool = NoneCapKeyPool(_load_nonecap_keys())
 
 DATA_DIR = os.getenv("DATA_DIR", ".").strip() or "."
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
@@ -1675,6 +1830,7 @@ async def on_ready():
     global build_number
     load_all()
     logger.info(f"✅ Bot online: {bot.user} (ID: {bot.user.id})")
+    logger.info(f"✅ NoneCap API keys: đã tải {len(nonecap_pool.keys)} key")
 
     bot.add_view(PanelView())
     bot.add_view(TermsView())
@@ -1946,12 +2102,17 @@ class TokenModalQuest(Modal, title="Nhập Token Discord"):
                 pass
 
 # ── QR Flow ──────────────────────────────────────────────────────────────────
-async def _solve_hcaptcha(sitekey: str, rqdata: str, rqtoken: str) -> tuple[Optional[str], Optional[str]]:
-    if not NONECAP_API_KEY:
-        return None, None
-
+async def _solve_hcaptcha_with_key(
+    api_key: str,
+    sitekey: str,
+    rqdata: str,
+) -> tuple[Optional[str], Optional[str], bool]:
+    """
+    Giải hCaptcha bằng 1 key cụ thể.
+    Trả về (token, user_agent, should_rotate_key).
+    """
     headers = {
-        "Authorization": f"Bearer {NONECAP_API_KEY}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
     payload: Dict[str, Any] = {
@@ -1967,43 +2128,72 @@ async def _solve_hcaptcha(sitekey: str, rqdata: str, rqtoken: str) -> tuple[Opti
         async with aiohttp.ClientSession(timeout=timeout) as sess:
             async with sess.post(f"{NONECAP_API_BASE}/solves?wait=90", json=payload, headers=headers) as r:
                 data = await r.json(content_type=None)
+                if r.status in (401, 402, 403, 429):
+                    logger.warning(f"[NoneCap] Key {_mask_key(api_key)} trả về HTTP {r.status}: {data} — sẽ xoay key khác")
+                    return None, None, True
                 if r.status >= 400:
-                    logger.error(f"[NoneCap] HTTP {r.status}: {data}")
-                    return None, None
+                    logger.error(f"[NoneCap] HTTP {r.status} ({_mask_key(api_key)}): {data}")
+                    return None, None, False
 
             token = data.get("token")
             if token:
-                return token, data.get("user_agent")
+                return token, data.get("user_agent"), False
 
             status = str(data.get("status", "")).lower()
             if status in ("failed", "cancelled", "expired", "error"):
-                logger.error(f"[NoneCap] Solve thất bại: {data.get('error') or data}")
-                return None, None
+                logger.error(f"[NoneCap] Solve thất bại ({_mask_key(api_key)}): {data.get('error') or data}")
+                return None, None, False
 
             solve_id = data.get("id")
             if not solve_id:
-                logger.error(f"[NoneCap] Không nhận được solve id: {data}")
-                return None, None
+                logger.error(f"[NoneCap] Không nhận được solve id ({_mask_key(api_key)}): {data}")
+                return None, None, False
 
             for _ in range(10):
                 async with sess.get(f"{NONECAP_API_BASE}/solves/{solve_id}?wait=30", headers=headers) as r:
                     result = await r.json(content_type=None)
+                    if r.status in (401, 402, 403, 429):
+                        logger.warning(f"[NoneCap] Poll HTTP {r.status} ({_mask_key(api_key)}): {result}")
+                        return None, None, True
                     if r.status >= 400:
-                        logger.error(f"[NoneCap] Poll HTTP {r.status}: {result}")
-                        return None, None
+                        logger.error(f"[NoneCap] Poll HTTP {r.status} ({_mask_key(api_key)}): {result}")
+                        return None, None, False
 
                 token = result.get("token")
                 if token:
-                    return token, result.get("user_agent")
+                    return token, result.get("user_agent"), False
 
                 status = str(result.get("status", "")).lower()
                 if status in ("failed", "cancelled", "expired", "error"):
-                    logger.error(f"[NoneCap] Poll thất bại: {result.get('error') or result}")
-                    return None, None
+                    logger.error(f"[NoneCap] Poll thất bại ({_mask_key(api_key)}): {result.get('error') or result}")
+                    return None, None, False
 
                 await asyncio.sleep(2)
     except Exception as e:
-        logger.error(f"[NoneCap] Lỗi gọi API: {type(e).__name__}: {e}")
+        logger.error(f"[NoneCap] Lỗi gọi API ({_mask_key(api_key)}): {type(e).__name__}: {e}")
+    return None, None, False
+
+async def _solve_hcaptcha(
+    sitekey: str,
+    rqdata: str,
+    rqtoken: str,
+    preferred_key: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    if not nonecap_pool.has_keys():
+        return None, None
+
+    tried: Set[str] = set()
+    current_key = preferred_key or await nonecap_pool.select_active_key()
+
+    while current_key:
+        tried.add(current_key)
+        token, ua, should_rotate = await _solve_hcaptcha_with_key(current_key, sitekey, rqdata)
+        if token:
+            return token, ua
+        if not should_rotate:
+            return None, None
+        current_key = await nonecap_pool.select_active_key(exclude=tried)
+
     return None, None
 
 async def _exchange_ticket(
@@ -2034,6 +2224,13 @@ async def _qr_flow_bg(interaction: discord.Interaction):
     if uid in active_sessions and active_sessions[uid].running:
         await interaction.followup.send(view=_simple_panel(f"{EMOJIS['warning']} Đang chạy", "Bạn đã có phiên đang chạy. Nhấn **Stop Quest** để dừng trước.", discord.Color.orange()), ephemeral=True)
         return
+
+    # Kiểm tra trước credit của key NoneCap đang dùng; nếu hết thì xoay sang key khác ngay
+    active_nonecap_key: Optional[str] = None
+    if nonecap_pool.has_keys():
+        active_nonecap_key = await nonecap_pool.select_active_key()
+        if not active_nonecap_key:
+            logger.warning(f"[QR Auth] Tất cả {len(nonecap_pool.keys)} key NoneCap đều hết credit trước khi tạo QR cho user {uid}")
 
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pub_der = private_key.public_key().public_bytes(encoding=serialization.Encoding.DER,
@@ -2120,13 +2317,18 @@ async def _qr_flow_bg(interaction: discord.Interaction):
                             sitekey = data.get("captcha_sitekey", "")
                             rqdata = data.get("captcha_rqdata", "")
                             rqtoken = data.get("captcha_rqtoken", "")
-                            if not NONECAP_API_KEY:
-                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['locked']} Cần CAPTCHA", "Chrome fingerprint không đủ bypass captcha lần này.\nThêm secret **NONECAP_API_KEY** (nonecap.com) để tự động giải.", discord.Color.orange()), ephemeral=True)
+                            if not nonecap_pool.has_keys():
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['locked']} Cần xác minh CAPTCHA", "Hệ thống hiện chưa thể tự động xác minh captcha.\nVui lòng thử lại sau hoặc đăng nhập bằng **Token**.", discord.Color.orange()), ephemeral=True)
                                 return
-                            await interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "NoneCap đang xử lý...", discord.Color.blurple()), ephemeral=True)
-                            captcha_token, solved_ua = await _solve_hcaptcha(sitekey, rqdata, rqtoken)
+                            if not active_nonecap_key:
+                                active_nonecap_key = await nonecap_pool.select_active_key()
+                            if not active_nonecap_key:
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Tạm hết lượt giải Captcha", "Hệ thống giải captcha tạm thời quá tải hoặc hết lượt.\nVui lòng báo admin hoặc đăng nhập bằng **Token**.", discord.Color.red()), ephemeral=True)
+                                return
+                            await interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "Hệ thống đang tự động xử lý, vui lòng chờ giây lát...", discord.Color.blurple()), ephemeral=True)
+                            captcha_token, solved_ua = await _solve_hcaptcha(sitekey, rqdata, rqtoken, preferred_key=active_nonecap_key)
                             if not captcha_token:
-                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Captcha thất bại", "NoneCap không giải được. Kiểm tra NONECAP_API_KEY và số dư.", discord.Color.red()), ephemeral=True)
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Captcha thất bại", "Không thể tự động giải captcha lần này.\nVui lòng thử lại hoặc đăng nhập bằng **Token**.", discord.Color.red()), ephemeral=True)
                                 return
                             status, data = await _exchange_ticket(ticket, captcha_token, rqtoken, solved_ua)
                             logger.info(f"[QR Auth] captcha retry status={status}")
