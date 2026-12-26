@@ -199,6 +199,35 @@ class NoneCapKeyPool:
 
 nonecap_pool = NoneCapKeyPool(_load_nonecap_keys())
 
+try:
+    MAX_CONCURRENT_CAPTCHA = max(1, int((os.getenv("MAX_CONCURRENT_CAPTCHA", "4") or "4").strip()))
+except ValueError:
+    MAX_CONCURRENT_CAPTCHA = 4
+
+_active_captcha_solves: int = 0
+_captcha_slot_lock: Optional[asyncio.Lock] = None
+_active_qr_users: Set[int] = set()
+
+def _get_captcha_slot_lock() -> asyncio.Lock:
+    global _captcha_slot_lock
+    if _captcha_slot_lock is None:
+        _captcha_slot_lock = asyncio.Lock()
+    return _captcha_slot_lock
+
+async def _try_acquire_captcha_slot() -> tuple[bool, int]:
+    global _active_captcha_solves
+    async with _get_captcha_slot_lock():
+        if _active_captcha_solves >= MAX_CONCURRENT_CAPTCHA:
+            return False, _active_captcha_solves
+        _active_captcha_solves += 1
+        return True, _active_captcha_solves
+
+async def _release_captcha_slot() -> int:
+    global _active_captcha_solves
+    async with _get_captcha_slot_lock():
+        _active_captcha_solves = max(0, _active_captcha_solves - 1)
+        return _active_captcha_solves
+
 DATA_DIR = os.getenv("DATA_DIR", ".").strip() or "."
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 HISTORY_FILE = os.path.join(DATA_DIR, "quest_history.json")
@@ -2225,24 +2254,50 @@ async def _qr_flow_bg(interaction: discord.Interaction):
         await interaction.followup.send(view=_simple_panel(f"{EMOJIS['warning']} Đang chạy", "Bạn đã có phiên đang chạy. Nhấn **Stop Quest** để dừng trước.", discord.Color.orange()), ephemeral=True)
         return
 
-    # Kiểm tra trước credit của key NoneCap đang dùng; nếu hết thì xoay sang key khác ngay
-    active_nonecap_key: Optional[str] = None
-    if nonecap_pool.has_keys():
-        active_nonecap_key = await nonecap_pool.select_active_key()
-        if not active_nonecap_key:
-            logger.warning(f"[QR Auth] Tất cả {len(nonecap_pool.keys)} key NoneCap đều hết credit trước khi tạo QR cho user {uid}")
+    if uid in _active_qr_users:
+        await interaction.followup.send(
+            view=_simple_panel(
+                f"{EMOJIS['warning']} Đang có mã QR đang mở",
+                "Bạn đã tạo một mã QR trước đó và phiên vẫn đang chờ xác nhận.\nVui lòng quét mã QR vừa gửi hoặc đợi mã cũ hết hạn rồi thử lại.",
+                discord.Color.orange(),
+            ),
+            ephemeral=True,
+        )
+        return
 
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pub_der = private_key.public_key().public_bytes(encoding=serialization.Encoding.DER,
-                                                    format=serialization.PublicFormat.SubjectPublicKeyInfo)
-    encoded_public_key = base64.b64encode(pub_der).decode()
+    # Chặn sớm nếu bot đang giải đủ số captcha đồng thời (mặc định 4/4)
+    if _active_captcha_solves >= MAX_CONCURRENT_CAPTCHA:
+        logger.info(f"[QR Auth] Từ chối user {uid} ở bước tạo QR: đang giải {_active_captcha_solves}/{MAX_CONCURRENT_CAPTCHA} captcha cùng lúc")
+        await interaction.followup.send(
+            view=_simple_panel(
+                f"{EMOJIS['warning']} Hệ thống đang bận",
+                f"Hiện đang đủ số lượng giải captcha cùng lúc (**{_active_captcha_solves}/{MAX_CONCURRENT_CAPTCHA}**).\n"
+                f"Bạn hãy đợi sau **30 giây** để thực hiện lại nhé (hoặc đăng nhập bằng **Token** để chạy ngay).",
+                discord.Color.orange(),
+            ),
+            ephemeral=True,
+        )
+        return
 
-    def _decrypt(encrypted_b64: str) -> bytes:
-        return private_key.decrypt(base64.b64decode(encrypted_b64),
-                                   asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
-                                                      algorithm=hashes.SHA256(), label=None))
-
+    _active_qr_users.add(uid)
     try:
+        # Kiểm tra trước credit của key NoneCap đang dùng; nếu hết thì xoay sang key khác ngay
+        active_nonecap_key: Optional[str] = None
+        if nonecap_pool.has_keys():
+            active_nonecap_key = await nonecap_pool.select_active_key()
+            if not active_nonecap_key:
+                logger.warning(f"[QR Auth] Tất cả {len(nonecap_pool.keys)} key NoneCap đều hết credit trước khi tạo QR cho user {uid}")
+
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pub_der = private_key.public_key().public_bytes(encoding=serialization.Encoding.DER,
+                                                        format=serialization.PublicFormat.SubjectPublicKeyInfo)
+        encoded_public_key = base64.b64encode(pub_der).decode()
+
+        def _decrypt(encrypted_b64: str) -> bytes:
+            return private_key.decrypt(base64.b64decode(encrypted_b64),
+                                       asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
+                                                          algorithm=hashes.SHA256(), label=None))
+
         uri = "wss://remote-auth-gateway.discord.gg/?v=2"
         extra_headers = {"Origin": "https://discord.com"}
         async with websockets.connect(uri, additional_headers=extra_headers) as ws:
@@ -2262,14 +2317,48 @@ async def _qr_flow_bg(interaction: discord.Interaction):
                 await ws.send(json.dumps({"op": "nonce_proof", "proof": proof}))
                 msg = json.loads(await ws.recv())
                 fingerprint = msg["fingerprint"]
-                qr_url = f"https://discordapp.com/ra/{fingerprint}"
+                qr_url = f"https://discord.com/ra/{fingerprint}"
                 qr_img = qrcode.make(qr_url)
                 buf = io.BytesIO()
                 qr_img.save(buf, format="PNG")
                 buf.seek(0)
+
+                qr_row = discord.ui.ActionRow()
+                qr_row.add_item(
+                    discord.ui.Button(
+                        label="Mở link xác nhận QR",
+                        style=discord.ButtonStyle.link,
+                        url=qr_url,
+                        emoji=EMOJIS['phone'],
+                    )
+                )
+                qr_view = _layout(
+                    discord.ui.Container(
+                        _text(
+                            f"## {EMOJIS['phone']} Quét mã QR để đăng nhập\n"
+                            f"**Mở Discord App** → Ảnh đại diện → **Quét mã QR**\n"
+                            f"Sau khi quét, nhấn **Xác nhận** sớm ngay trên app."
+                        ),
+                        _sep(),
+                        discord.ui.MediaGallery(
+                            discord.MediaGalleryItem(
+                                discord.UnfurledMediaItem("attachment://discord_qr.png")
+                            )
+                        ),
+                        _sep(),
+                        _text(
+                            f"**Link QR:**\n`{qr_url}`\n"
+                            f"-# Mã QR có hiệu lực trong **120 giây**."
+                        ),
+                        qr_row,
+                        accent_color=discord.Color.blurple(),
+                    )
+                )
                 await interaction.followup.send(
-                    content=f"## {EMOJIS['phone']} Quét mã QR để đăng nhập\n**Mở Discord App** → Ảnh đại diện → **Quét mã QR**\nSau khi quét, nhấn **Xác nhận** trên app.\n-# Mã QR có hiệu lực trong **120 giây**.",
-                    file=discord.File(buf, filename="discord_qr.png"), ephemeral=True)
+                    view=qr_view,
+                    file=discord.File(buf, filename="discord_qr.png"),
+                    ephemeral=True,
+                )
 
                 token = None
                 async for raw in ws:
@@ -2325,8 +2414,34 @@ async def _qr_flow_bg(interaction: discord.Interaction):
                             if not active_nonecap_key:
                                 await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Tạm hết lượt giải Captcha", "Hệ thống giải captcha tạm thời quá tải hoặc hết lượt.\nVui lòng báo admin hoặc đăng nhập bằng **Token**.", discord.Color.red()), ephemeral=True)
                                 return
-                            await interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "Hệ thống đang tự động xử lý, vui lòng chờ giây lát...", discord.Color.blurple()), ephemeral=True)
-                            captcha_token, solved_ua = await _solve_hcaptcha(sitekey, rqdata, rqtoken, preferred_key=active_nonecap_key)
+
+                            acquired, current_solving = await _try_acquire_captcha_slot()
+                            if not acquired:
+                                logger.info(f"[QR Auth] Từ chối user {uid} ở bước giải captcha: đang giải {current_solving}/{MAX_CONCURRENT_CAPTCHA} lượt cùng lúc")
+                                await interaction.followup.send(
+                                    view=_simple_panel(
+                                        f"{EMOJIS['warning']} Hệ thống đang bận",
+                                        f"Hiện đang đủ số lượng giải captcha cùng lúc (**{current_solving}/{MAX_CONCURRENT_CAPTCHA}**).\n"
+                                        f"Bạn hãy đợi sau **30 giây** để thực hiện lại nhé (hoặc đăng nhập bằng **Token** để chạy ngay).",
+                                        discord.Color.orange(),
+                                    ),
+                                    ephemeral=True,
+                                )
+                                return
+
+                            try:
+                                logger.info(f"[QR Auth] Giữ slot giải captcha cho user {uid} ({current_solving}/{MAX_CONCURRENT_CAPTCHA})")
+                                async def _notify_solving():
+                                    try:
+                                        await interaction.followup.send(view=_simple_panel(f"{EMOJIS['robot']} Đang giải captcha...", "Hệ thống đang tự động xử lý, vui lòng chờ giây lát...", discord.Color.blurple()), ephemeral=True)
+                                    except Exception:
+                                        pass
+                                asyncio.create_task(_notify_solving())
+                                captcha_token, solved_ua = await _solve_hcaptcha(sitekey, rqdata, rqtoken, preferred_key=active_nonecap_key)
+                            finally:
+                                remaining_slots = await _release_captcha_slot()
+                                logger.info(f"[QR Auth] Nhả slot giải captcha của user {uid} (đang giải: {remaining_slots}/{MAX_CONCURRENT_CAPTCHA})")
+
                             if not captcha_token:
                                 await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Captcha thất bại", "Không thể tự động giải captcha lần này.\nVui lòng thử lại hoặc đăng nhập bằng **Token**.", discord.Color.red()), ephemeral=True)
                                 return
@@ -2335,7 +2450,18 @@ async def _qr_flow_bg(interaction: discord.Interaction):
                         enc_token = data.get("encrypted_token")
                         if not enc_token:
                             err_msg = data.get("message", str(data))
-                            await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Lỗi QR", f"API {status}: {err_msg}", discord.Color.red()), ephemeral=True)
+                            logger.warning(f"[QR Auth] Đổi ticket thất bại: status={status} msg={err_msg}")
+                            if status == 404 or data.get("code") == 20042 or "invalid remote authentication ticket" in str(err_msg).lower():
+                                await interaction.followup.send(
+                                    view=_simple_panel(
+                                        f"{EMOJIS['warning']} Phiên QR đã hết hạn",
+                                        "Phiên xác nhận QR đã hết hạn trong lúc xác minh.\nVui lòng bấm quét lại mã QR mới và **nhấn Xác nhận sớm** ngay sau khi tạo mã (hoặc đăng nhập bằng **Token**).",
+                                        discord.Color.orange(),
+                                    ),
+                                    ephemeral=True,
+                                )
+                            else:
+                                await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Lỗi QR", f"API {status}: {err_msg}", discord.Color.red()), ephemeral=True)
                             return
                         token = _decrypt(enc_token).decode()
                         break
@@ -2354,6 +2480,8 @@ async def _qr_flow_bg(interaction: discord.Interaction):
         try:
             await interaction.followup.send(view=_simple_panel(f"{EMOJIS['red_cross']} Lỗi QR", f"```{e}```", discord.Color.red()), ephemeral=True)
         except Exception: pass
+    finally:
+        _active_qr_users.discard(uid)
 
 # ── Panel View ──────────────────────────────────────────────────────────────
 class PanelContainer(discord.ui.Container):
